@@ -1237,6 +1237,15 @@
       `;
     }
 
+    function normalizeYearlyCategory(rawName) {
+      const n = String(rawName || '').trim();
+      if (!n) return 'อื่นๆ';
+      if (/^(ค่า)?น้ำมัน(รถ)?\s*\d*$/.test(n)) {
+        return 'ค่าน้ำมัน';
+      }
+      return n;
+    }
+
     function renderYearView() {
       const months = state.years[state.selectedYear];
       const stats = months.map(m => calcMonthStats(m));
@@ -1251,10 +1260,12 @@
         for (const it of months[i].expenses) {
           const val = it.amount;
           if (val <= 0) continue;
-          const key = it.name.trim() || 'อื่นๆ';
-          if (!catTotals[key]) catTotals[key] = { paid: 0, planned: 0 };
+          const rawKey = it.name.trim() || 'อื่นๆ';
+          const key = normalizeYearlyCategory(rawKey);
+          if (!catTotals[key]) catTotals[key] = { paid: 0, planned: 0, subNames: new Set() };
           catTotals[key].planned += val;
           if (it.checked) catTotals[key].paid += val;
+          catTotals[key].subNames.add(rawKey);
         }
       }
       const sumActualRemain = sumIncPaid - sumExpPaid;
@@ -1389,7 +1400,7 @@
                 return `
                   <div class="space-y-1">
                     <div class="flex items-center justify-between text-xs gap-2">
-                      <span class="font-medium truncate">${esc(c.name)}</span>
+                      <span class="font-medium truncate">${esc(c.name)}${c.subNames && c.subNames.size > 1 ? ` <span class="font-normal text-[var(--muted-foreground)]">(รวม ${c.subNames.size} รายการ)</span>` : ''}</span>
                       <span class="font-amount shrink-0">
                         <strong class="text-[var(--foreground)]">฿${fmt(c.paid)}</strong>
                         ${c.planned > c.paid ? `<span class="text-[var(--muted-foreground)]"> / ${fmt(c.planned)}</span>` : ''}
