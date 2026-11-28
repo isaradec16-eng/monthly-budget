@@ -1,0 +1,17 @@
+{
+  "name": "แผนการเงินรายเดือน",
+  "short_name": "แผนการเงิน",
+  "description": "เว็บแอปลงบัญชีและวางแผนการใช้เงินรายเดือน สไตล์มินิมอล สีโอรส เชื่อมซิงค์สองทางกับ Google Sheets",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#FBF7F5",
+  "theme_color": "#D96F60",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
