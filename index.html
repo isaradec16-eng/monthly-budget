@@ -31,6 +31,7 @@
       --secondary: #F8ECE8;
       --accent: #F3DDD5;
       --success: #2C9670;
+      --saving: #2B8A8A;
       --warning: #CE7E29;
       --error: #C85650;
       --oros-hero-bg: linear-gradient(135deg, #FFF6F3 0%, #FCE7E0 100%);
@@ -58,6 +59,7 @@
       --secondary: #332725;
       --accent: #42322F;
       --success: #4AC095;
+      --saving: #56B8B8;
       --warning: #E89D4C;
       --error: #E5736C;
       --oros-hero-bg: linear-gradient(135deg, #2D2220 0%, #3A2926 100%);
@@ -168,7 +170,7 @@
               { id: uid(), name: 'ตกเบิก/โบนัส', checked: false, amount: 0, planned: 0, expr: '', note: '' }
             ],
         expenses: tpl
-          ? tpl.expenses.map(it => ({ id: uid(), name: it.name, checked: false, amount: it.amount, planned: it.amount, expr: '', note: '' }))
+          ? tpl.expenses.map(it => ({ id: uid(), name: it.name, checked: false, amount: it.amount, planned: it.amount, expr: '', note: '', isSaving: it.isSaving || undefined }))
           : [
               { id: uid(), name: 'พ่อ-แม่', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'โทรศัพท์', checked: false, amount: 0, planned: 0, expr: '', note: '' },
@@ -612,31 +614,45 @@
       return state.years[state.selectedYear][state.selectedMonth];
     }
 
+    function isSavingsItem(it) {
+      return Boolean(it && (it.isSaving || /ออม/.test(String(it.name || ''))));
+    }
+
     function calcMonthStats(m) {
       let incPaid = 0, incWait = 0, expPaid = 0, expWait = 0;
-      let aomsinPaid = 0, aomsinPlan = 0;
-      let incDoneCnt = 0, expDoneCnt = 0;
+      let spendPaid = 0, spendWait = 0, savPaid = 0, savWait = 0;
+      let incDoneCnt = 0, expDoneCnt = 0, savDoneCnt = 0, savTotalCnt = 0;
       for (const it of m.incomes) {
         if (it.checked) { incPaid += it.amount; incDoneCnt++; }
         else { incWait += it.amount; }
       }
       for (const it of m.expenses) {
+        const isSav = isSavingsItem(it);
         if (it.checked) { expPaid += it.amount; expDoneCnt++; }
         else { expWait += it.amount; }
-        if (String(it.name || '').trim() === 'ออมสิน') {
-          aomsinPlan += it.amount;
-          if (it.checked) aomsinPaid += it.amount;
+        if (isSav) {
+          savTotalCnt++;
+          if (it.checked) { savPaid += it.amount; savDoneCnt++; }
+          else { savWait += it.amount; }
+        } else {
+          if (it.checked) spendPaid += it.amount;
+          else spendWait += it.amount;
         }
       }
       const actualRemaining = incPaid - expPaid;
       const totalInc = incPaid + incWait;
       const totalExp = expPaid + expWait;
+      const spendTotal = spendPaid + spendWait;
+      const savTotal = savPaid + savWait;
       const projectedRemaining = totalInc - totalExp;
       const paidPct = totalExp > 0 ? Math.min(100, Math.round((expPaid / totalExp) * 100)) : (expDoneCnt > 0 ? 100 : 0);
+      const spendPaidPct = spendTotal > 0 ? Math.min(100, Math.round((spendPaid / spendTotal) * 100)) : 0;
       return {
         incPaid, incWait, totalInc,
         expPaid, expWait, totalExp,
-        aomsinPaid, aomsinPlan,
+        spendPaid, spendWait, spendTotal, spendPaidPct,
+        savPaid, savWait, savTotal,
+        savDoneCnt, savTotalCnt,
         actualRemaining, projectedRemaining,
         incDoneCnt, incTotalCnt: m.incomes.length,
         expDoneCnt, expTotalCnt: m.expenses.length,
@@ -730,14 +746,17 @@
         return false;
       }
       const m = currentMonthData();
-      m[section].push({
+      const isSav = section === 'savings';
+      const targetSec = isSav ? 'expenses' : section;
+      m[targetSec].push({
         id: uid(),
         name: cleanName,
         checked: Boolean(checked),
         amount: res.value,
         planned: res.value,
         expr: res.expr,
-        note: ''
+        note: '',
+        isSaving: isSav || undefined
       });
       state.addingSection = null;
       state.modal = null;
@@ -779,7 +798,8 @@
           amount: it.amount,
           planned: it.amount,
           expr: it.expr,
-          note: ''
+          note: '',
+          isSaving: it.isSaving || undefined
         })),
         notes: ''
       };
@@ -815,15 +835,20 @@
         ['คงเหลือจริง', st.actualRemaining.toFixed(2)],
         ['รายรับเข้าแล้ว', st.incPaid.toFixed(2)],
         ['รายรับรอเข้า', st.incWait.toFixed(2)],
-        ['จ่ายแล้ว', st.expPaid.toFixed(2)],
-        ['ยอดค้างจ่าย', st.expWait.toFixed(2)],
+        ['รายจ่ายแล้ว', st.spendPaid.toFixed(2)],
+        ['รายจ่ายค้างจ่าย', st.spendWait.toFixed(2)],
+        ['ออมแล้ว', st.savPaid.toFixed(2)],
+        ['รอออม', st.savWait.toFixed(2)],
         [],
         ['ประเภท', 'สถานะ', 'รายการ', 'ยอดเงิน', 'สูตร/หมายเหตุ']
       ];
       for (const it of m.incomes) {
         rows.push(['รายรับ', it.checked ? 'เข้าแล้ว' : 'รอเข้า', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
       }
-      for (const it of m.expenses) {
+      for (const it of m.expenses.filter(isSavingsItem)) {
+        rows.push(['ออม', it.checked ? 'ออมแล้ว' : 'รอออม', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
+      }
+      for (const it of m.expenses.filter(x => !isSavingsItem(x))) {
         rows.push(['รายจ่าย', it.checked ? 'จ่ายแล้ว' : 'ค้างจ่าย', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
       }
       const csv = '\uFEFF' + rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
@@ -872,7 +897,7 @@
     }
 
     // ==================== RENDERING ====================
-    function renderChecklistRow(section, it) {
+    function renderChecklistRow(section, it, rowNum) {
       const isEditing = state.editingAmountId === it.id;
       const isIncome = section === 'incomes';
       const hasDiff = it.checked && it.planned > 0 && Math.abs(it.amount - it.planned) >= 0.01;
@@ -886,12 +911,17 @@
         }
       }
 
+      const isSav = !isIncome && isSavingsItem(it);
       const checkboxBg = it.checked
-        ? (isIncome ? 'bg-[var(--success)] border-[var(--success)] text-[var(--primary-foreground)]' : 'bg-[var(--primary)] border-[var(--primary)] text-[var(--primary-foreground)]')
+        ? (isIncome
+            ? 'bg-[var(--success)] border-[var(--success)] text-[var(--primary-foreground)]'
+            : (isSav
+                ? 'bg-[var(--saving)] border-[var(--saving)] text-[var(--primary-foreground)]'
+                : 'bg-[var(--primary)] border-[var(--primary)] text-[var(--primary-foreground)]'))
         : 'bg-transparent border-[var(--placeholder)] hover:border-[var(--primary)]';
 
       const amtColor = it.checked
-        ? (isIncome ? 'text-[var(--success)]' : 'text-[var(--foreground)]')
+        ? (isIncome ? 'text-[var(--success)]' : (isSav ? 'text-[var(--saving)]' : 'text-[var(--foreground)]'))
         : 'text-[var(--muted-foreground)]';
 
       return `
@@ -918,8 +948,8 @@
                 data-id="${it.id}"
                 class="text-left text-sm font-medium truncate max-w-full cursor-pointer hover:underline text-[var(--foreground)]"
                 title="แตะเพื่อแก้ไขชื่อ หมายเหตุ หรือลบรายการ"
-              >${esc(it.name)}</button>
-              ${!it.checked && it.amount > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded bg-[var(--tint-warning)] text-[var(--warning)] font-medium">${isIncome ? 'รอเข้า' : 'ค้างจ่าย'}</span>` : ''}
+              >${rowNum ? `<span class="text-xs text-[var(--muted-foreground)] font-normal mr-1 tabular-nums">${rowNum}.</span>` : ''}${esc(it.name)}</button>
+              ${!it.checked && it.amount > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded bg-[var(--tint-warning)] text-[var(--warning)] font-medium">${isIncome ? 'รอเข้า' : (isSav ? 'รอออม' : 'ค้างจ่าย')}</span>` : ''}
             </div>
             ${(it.expr || it.note || hasDiff) ? `
               <div class="flex items-center gap-2 flex-wrap mt-0.5 text-xs text-[var(--muted-foreground)]">
@@ -958,7 +988,7 @@
                       data-section="${section}"
                       data-id="${it.id}"
                       class="shrink-0 px-3 py-2 sm:py-1.5 rounded-lg bg-[var(--success)] text-[var(--primary-foreground)] text-xs font-medium cursor-pointer whitespace-nowrap"
-                    >✓ ${isIncome ? 'เข้าแล้ว' : 'จ่ายแล้ว'}</button>
+                    >✓ ${isIncome ? 'เข้าแล้ว' : (isSav ? 'ออมแล้ว' : 'จ่ายแล้ว')}</button>
                   ` : ''}
                 </div>
                 ${state.editingAmountError
@@ -995,6 +1025,7 @@
     function renderAddForm(section) {
       if (state.addingSection !== section) return '';
       const isIncome = section === 'incomes';
+      const isSav = section === 'savings';
       return `
         <form data-form="add-item" data-section="${section}" class="fade-in p-3 sm:p-4 bg-[var(--tint-soft)] border-t border-[var(--card-border)] space-y-2.5">
           <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
@@ -1003,7 +1034,7 @@
               name="name"
               type="text"
               required
-              placeholder="${isIncome ? 'ชื่อรายรับ เช่น เงินพิเศษ, โบนัส' : 'ชื่อรายจ่าย เช่น ค่าอินเทอร์เน็ต, ทำฟัน'}"
+              placeholder="${isIncome ? 'ชื่อรายรับ เช่น เงินพิเศษ, โบนัส' : (isSav ? 'ชื่อรายการออม เช่น ออมทอง, กองทุน' : 'ชื่อรายจ่าย เช่น ค่าอินเทอร์เน็ต, ทำฟัน')}"
               class="sm:col-span-6 px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]"
             />
             <input
@@ -1018,7 +1049,7 @@
           <div class="flex items-center justify-between text-xs">
             <label class="flex items-center gap-2 text-[var(--muted-foreground)] cursor-pointer">
               <input type="checkbox" name="checked" class="accent-[var(--primary)] w-4 h-4 rounded" />
-              <span>${isIncome ? 'ติ๊กเข้าบัญชีแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที'}</span>
+              <span>${isIncome ? 'ติ๊กเข้าบัญชีแล้วทันที' : (isSav ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
             </label>
             <button type="button" data-action="close-add" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">ยกเลิก</button>
           </div>
@@ -1031,9 +1062,11 @@
       const st = calcMonthStats(m);
       const yrShort = state.selectedYear.slice(-2);
 
-      const pendingCount = m.expenses.filter(x => !x.checked && x.amount > 0).length;
-      const paidCount = m.expenses.filter(x => x.checked).length;
-      const filteredExpenses = m.expenses.filter(it => {
+      const savingsItems = m.expenses.filter(isSavingsItem);
+      const spendingItems = m.expenses.filter(it => !isSavingsItem(it));
+      const pendingCount = spendingItems.filter(x => !x.checked && x.amount > 0).length;
+      const paidCount = spendingItems.filter(x => x.checked).length;
+      const filteredExpenses = spendingItems.filter(it => {
         if (state.expenseFilter === 'pending') return !it.checked;
         if (state.expenseFilter === 'paid') return it.checked;
         return true;
@@ -1095,70 +1128,85 @@
         </div>
 
         <!-- Summary Cards -->
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <!-- Remaining Hero -->
-          <div class="oros-hero border rounded-2xl p-4 sm:p-5 flex flex-col justify-between">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium text-[var(--muted-foreground)]">เหลือจริงตอนนี้ · ${THAI_MONTHS[state.selectedMonth]} ${yrShort}</span>
-              <span class="text-xs px-2.5 py-0.5 rounded-full ${st.actualRemaining >= 0 ? 'bg-[var(--card)] text-[var(--primary)]' : 'bg-[var(--tint-error)] text-[var(--error)]'} font-medium">
-                ${st.actualRemaining >= 0 ? 'คงเหลือบวก' : 'ติดลบ'}
+          <div class="oros-hero border rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs font-medium text-[var(--muted-foreground)] truncate">เหลือจริง · ${THAI_MONTHS_SHORT[state.selectedMonth]} ${yrShort}</span>
+              <span class="shrink-0 text-[11px] px-2 py-0.5 rounded-full ${st.actualRemaining >= 0 ? 'bg-[var(--card)] text-[var(--primary)]' : 'bg-[var(--tint-error)] text-[var(--error)]'} font-medium">
+                ${st.actualRemaining >= 0 ? 'บวก' : 'ติดลบ'}
               </span>
             </div>
-            <div class="mt-2.5 text-2xl sm:text-3xl font-bold font-heading tabular-nums tracking-tight ${st.actualRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">
+            <div class="mt-2 text-xl sm:text-2xl font-bold font-heading tabular-nums tracking-tight ${st.actualRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">
               ฿${fmt(st.actualRemaining)}
             </div>
-            <div class="mt-3 pt-2.5 border-t border-[var(--border)] flex items-center justify-between text-xs text-[var(--muted-foreground)]">
-              <span>คาดการณ์ทั้งเดือน</span>
-              <span class="font-amount font-semibold ${st.projectedRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">฿${fmt(st.projectedRemaining)}</span>
+            <div class="mt-2.5 pt-2 border-t border-[var(--border)] flex items-center justify-between gap-1 text-xs text-[var(--muted-foreground)]">
+              <span class="truncate">คาดการณ์</span>
+              <span class="font-amount font-semibold shrink-0 ${st.projectedRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">฿${fmt(st.projectedRemaining)}</span>
             </div>
           </div>
 
           <!-- Income Card -->
-          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 sm:p-5 flex flex-col justify-between">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium text-[var(--muted-foreground)]">รายรับทั้งหมด (เข้าแล้ว)</span>
-              <span class="text-xs px-2 py-0.5 rounded-full bg-[var(--tint-success)] text-[var(--success)] font-medium tabular-nums">${st.incDoneCnt}/${st.incTotalCnt}</span>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs font-medium text-[var(--muted-foreground)] truncate">รายรับ (เข้าแล้ว)</span>
+              <span class="shrink-0 text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-success)] text-[var(--success)] font-medium tabular-nums">${st.incDoneCnt}/${st.incTotalCnt}</span>
             </div>
-            <div class="mt-2.5 text-2xl font-bold font-heading tabular-nums text-[var(--success)]">
+            <div class="mt-2 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--success)]">
               ฿${fmt(st.incPaid)}
             </div>
-            <div class="mt-3 pt-2.5 border-t border-[var(--card-border)] flex items-center justify-between text-xs">
+            <div class="mt-2.5 pt-2 border-t border-[var(--card-border)] flex items-center justify-between gap-1 text-xs">
               <span class="text-[var(--muted-foreground)]">รอเข้า</span>
               <span class="font-amount font-semibold ${st.incWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(st.incWait)}</span>
             </div>
           </div>
 
           <!-- Expense Card -->
-          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 sm:p-5 flex flex-col justify-between">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium text-[var(--muted-foreground)]">ยอดจ่ายทั้งหมด (จ่ายแล้ว)</span>
-              <span class="text-xs px-2 py-0.5 rounded-full bg-[var(--tint-primary)] text-[var(--primary)] font-medium tabular-nums">${st.paidPct}%</span>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs font-medium text-[var(--muted-foreground)] truncate">รายจ่าย (จ่ายแล้ว)</span>
+              <span class="shrink-0 text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-primary)] text-[var(--primary)] font-medium tabular-nums">${st.spendPaidPct}%</span>
             </div>
-            <div class="mt-2.5 text-2xl font-bold font-heading tabular-nums text-[var(--primary)]">
-              ฿${fmt(st.expPaid)}
+            <div class="mt-2 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--primary)]">
+              ฿${fmt(st.spendPaid)}
             </div>
-            <div class="mt-3 space-y-1.5">
-              <div class="w-full h-2 rounded-full bg-[var(--secondary)] overflow-hidden">
-                <div class="oros-bar h-full rounded-full transition-all duration-300" style="width: ${st.paidPct}%"></div>
+            <div class="mt-2.5 space-y-1.5">
+              <div class="w-full h-1.5 rounded-full bg-[var(--secondary)] overflow-hidden">
+                <div class="oros-bar h-full rounded-full transition-all duration-300" style="width: ${st.spendPaidPct}%"></div>
               </div>
-              <div class="flex items-center justify-between text-xs">
-                <span class="text-[var(--muted-foreground)]">ยอดค้างจ่าย</span>
-                <span class="font-amount font-semibold ${st.expWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(st.expWait)}</span>
+              <div class="flex items-center justify-between gap-1 text-xs">
+                <span class="text-[var(--muted-foreground)]">ค้างจ่าย</span>
+                <span class="font-amount font-semibold ${st.spendWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(st.spendWait)}</span>
               </div>
+            </div>
+          </div>
+
+          <!-- Savings Card -->
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-xs font-medium text-[var(--muted-foreground)] truncate">ออม (ออมแล้ว)</span>
+              <span class="shrink-0 text-[11px] px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--saving)] font-medium tabular-nums">${st.savDoneCnt}/${st.savTotalCnt}</span>
+            </div>
+            <div class="mt-2 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--saving)]">
+              ฿${fmt(st.savPaid)}
+            </div>
+            <div class="mt-2.5 pt-2 border-t border-[var(--card-border)] flex items-center justify-between gap-1 text-xs">
+              <span class="text-[var(--muted-foreground)]">รอออม</span>
+              <span class="font-amount font-semibold ${st.savWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(st.savWait)}</span>
             </div>
           </div>
         </div>
 
         ${!state.hintDismissed ? `
           <div class="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-[var(--secondary)] border border-[var(--border)] text-xs text-[var(--muted-foreground)]">
-            <span><strong class="text-[var(--foreground)]">วิธีใช้เร็วๆ:</strong> ติ๊กกล่องหน้าชื่อเมื่อรับ/จ่ายจริง · แตะตัวเลขเพื่อแก้ยอด (พิมพ์สูตรบวกได้ เช่น <code class="font-mono text-[var(--primary)]">492+493</code>) · แตะชื่อรายการเพื่อแก้ไขหรือลบ</span>
+            <span><strong class="text-[var(--foreground)]">วิธีใช้เร็วๆ:</strong> ติ๊กกล่องหน้าชื่อเมื่อรับ/จ่าย/ออมจริง · แตะตัวเลขเพื่อแก้ยอด (พิมพ์สูตรบวกได้ เช่น <code class="font-mono text-[var(--primary)]">492+493</code>) · แตะชื่อรายการเพื่อแก้ไขหรือลบ</span>
             <button type="button" data-action="dismiss-hint" class="shrink-0 px-2.5 py-1 rounded-lg hover:bg-[var(--card)] text-[var(--muted-foreground)] cursor-pointer">ซ่อน</button>
           </div>
         ` : ''}
 
         <!-- Main Two-Column Grid -->
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <!-- Left: Income + Notes -->
+          <!-- Left: Income + Savings + Notes -->
           <div class="lg:col-span-5 space-y-4">
             <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
               <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between gap-2">
@@ -1186,6 +1234,36 @@
               <div class="px-4 py-3 bg-[var(--tint-soft)] border-t border-[var(--card-border)] flex items-center justify-between text-xs">
                 <span class="text-[var(--muted-foreground)]">รวมแผนรายรับ</span>
                 <span class="font-amount font-semibold">฿${fmt(st.totalInc)}</span>
+              </div>
+            </section>
+
+            <!-- Savings Section (1. สหกรณ์ออม, 2. ออมสิน) -->
+            <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+              <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-full bg-[var(--saving)]"></span>
+                  <h2 class="text-sm font-semibold">ออม</h2>
+                  <span class="text-xs text-[var(--muted-foreground)] tabular-nums">(${st.savDoneCnt}/${st.savTotalCnt})</span>
+                </div>
+                <button
+                  type="button"
+                  data-action="open-add"
+                  data-section="savings"
+                  class="px-3 py-1 rounded-xl text-xs font-medium bg-[var(--secondary)] hover:bg-[var(--accent)] text-[var(--foreground)] cursor-pointer transition-colors"
+                >+ เพิ่ม</button>
+              </div>
+
+              <div>
+                ${savingsItems.length > 0
+                  ? savingsItems.map((it, idx) => renderChecklistRow('expenses', it, idx + 1)).join('')
+                  : '<div class="px-4 py-5 text-center text-xs text-[var(--muted-foreground)]">ยังไม่มีรายการออม</div>'}
+              </div>
+
+              ${renderAddForm('savings')}
+
+              <div class="px-4 py-3 bg-[var(--tint-soft)] border-t border-[var(--card-border)] flex items-center justify-between text-xs">
+                <span class="text-[var(--muted-foreground)]">ออมแล้ว <strong class="text-[var(--saving)] font-amount">฿${fmt(st.savPaid)}</strong></span>
+                <span class="text-[var(--muted-foreground)]">รวมแผนออม <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.savTotal)}</strong></span>
               </div>
             </section>
 
@@ -1258,10 +1336,10 @@
 
             <div class="px-4 py-3 bg-[var(--tint-soft)] border-t border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <div class="flex items-center gap-3 tabular-nums">
-                <span class="text-[var(--muted-foreground)]">จ่ายแล้ว <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.expPaid)}</strong></span>
-                <span class="text-[var(--muted-foreground)]">ค้างจ่าย <strong class="${st.expWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'} font-amount">฿${fmt(st.expWait)}</strong></span>
+                <span class="text-[var(--muted-foreground)]">จ่ายแล้ว <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.spendPaid)}</strong></span>
+                <span class="text-[var(--muted-foreground)]">ค้างจ่าย <strong class="${st.spendWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'} font-amount">฿${fmt(st.spendWait)}</strong></span>
               </div>
-              <span class="text-[var(--muted-foreground)] tabular-nums">รวมแผน <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.totalExp)}</strong></span>
+              <span class="text-[var(--muted-foreground)] tabular-nums">รวมแผน <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.spendTotal)}</strong></span>
             </div>
           </section>
         </div>
@@ -1281,23 +1359,35 @@
       const months = state.years[state.selectedYear];
       const stats = months.map(m => calcMonthStats(m));
 
-      let sumIncPaid = 0, sumIncWait = 0, sumExpPaid = 0, sumExpWait = 0, sumAomsinPaid = 0;
-      const catTotals = {};
+      let sumIncPaid = 0, sumIncWait = 0, sumExpPaid = 0, sumExpWait = 0;
+      let sumSpendPaid = 0, sumSpendWait = 0, sumSavPaid = 0, sumSavWait = 0;
+      const savCatTotals = {};
+      const spendCatTotals = {};
       for (let i = 0; i < 12; i++) {
         sumIncPaid += stats[i].incPaid;
         sumIncWait += stats[i].incWait;
         sumExpPaid += stats[i].expPaid;
         sumExpWait += stats[i].expWait;
-        sumAomsinPaid += stats[i].aomsinPaid;
+        sumSpendPaid += stats[i].spendPaid;
+        sumSpendWait += stats[i].spendWait;
+        sumSavPaid += stats[i].savPaid;
+        sumSavWait += stats[i].savWait;
         for (const it of months[i].expenses) {
           const val = it.amount;
-          if (val <= 0) continue;
           const rawKey = it.name.trim() || 'อื่นๆ';
           const key = normalizeYearlyCategory(rawKey);
-          if (!catTotals[key]) catTotals[key] = { paid: 0, planned: 0, subNames: new Set() };
-          catTotals[key].planned += val;
-          if (it.checked) catTotals[key].paid += val;
-          catTotals[key].subNames.add(rawKey);
+          const sav = isSavingsItem(it);
+          if (sav) {
+            if (!savCatTotals[key]) savCatTotals[key] = { paid: 0, planned: 0 };
+            savCatTotals[key].planned += val;
+            if (it.checked) savCatTotals[key].paid += val;
+          } else {
+            if (val <= 0) continue;
+            if (!spendCatTotals[key]) spendCatTotals[key] = { paid: 0, planned: 0, subNames: new Set() };
+            spendCatTotals[key].planned += val;
+            if (it.checked) spendCatTotals[key].paid += val;
+            spendCatTotals[key].subNames.add(rawKey);
+          }
         }
       }
       const sumActualRemain = sumIncPaid - sumExpPaid;
@@ -1326,7 +1416,7 @@
         const barW = 14;
         return `
           <g class="cursor-pointer" data-action="jump-month" data-month="${idx}">
-            <title>${THAI_MONTHS[idx]} ${state.selectedYear}: รายรับ ฿${fmt(s.totalInc)} | รายจ่าย ฿${fmt(s.totalExp)} | คาดเหลือ ฿${fmt(s.projectedRemaining)}</title>
+            <title>${THAI_MONTHS[idx]} ${state.selectedYear}: รายรับ ฿${fmt(s.totalInc)} | รายจ่าย ฿${fmt(s.spendTotal)} | ออม ฿${fmt(s.savTotal)} | คาดเหลือ ฿${fmt(s.projectedRemaining)}</title>
             <rect x="${x0 - 4}" y="${topPad}" width="${colW - 8}" height="${plotH}" rx="4" fill="transparent" />
             <rect x="${x0}" y="${topPad + plotH - incH}" width="${barW}" height="${Math.max(0, incH)}" rx="3" fill="var(--success)" opacity="0.28" />
             <rect x="${x0}" y="${topPad + plotH - incPaidH}" width="${barW}" height="${Math.max(0, incPaidH)}" rx="3" fill="var(--success)" />
@@ -1337,31 +1427,38 @@
         `;
       }).join('');
 
-      const catList = Object.entries(catTotals)
+      const savCatList = Object.entries(savCatTotals).map(([name, v]) => ({ name, ...v }));
+      const maxSavCat = Math.max(1, ...savCatList.map(c => c.planned));
+      const catList = Object.entries(spendCatTotals)
         .map(([name, v]) => ({ name, ...v }))
         .sort((a, b) => b.planned - a.planned);
       const maxCat = Math.max(1, ...catList.map(c => c.planned));
 
       return `
-        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
-            <div class="text-xs text-[var(--muted-foreground)]">รายรับเข้าแล้วทั้งปี ${state.selectedYear}</div>
-            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--success)]">฿${fmt(sumIncPaid)}</div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">รายรับเข้าแล้วปี ${state.selectedYear}</div>
+            <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums text-[var(--success)]">฿${fmt(sumIncPaid)}</div>
             <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">รอเข้า ฿${fmt(sumIncWait)}</div>
           </div>
-          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
-            <div class="text-xs text-[var(--muted-foreground)]">จ่ายจริงแล้วทั้งปี</div>
-            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--primary)]">฿${fmt(sumExpPaid)}</div>
-            <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">ค้างจ่าย ฿${fmt(sumExpWait)}</div>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">รายจ่ายจริงทั้งปี</div>
+            <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums text-[var(--primary)]">฿${fmt(sumSpendPaid)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">ค้างจ่าย ฿${fmt(sumSpendWait)}</div>
           </div>
-          <div class="oros-hero border rounded-2xl p-4">
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">ออมจริงทั้งปี</div>
+            <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums text-[var(--saving)]">฿${fmt(sumSavPaid)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">รอออม ฿${fmt(sumSavWait)}</div>
+          </div>
+          <div class="oros-hero border rounded-2xl p-3.5 sm:p-4">
             <div class="text-xs text-[var(--muted-foreground)]">คงเหลือจริงสะสม</div>
-            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums ${sumActualRemain >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">฿${fmt(sumActualRemain)}</div>
-            <div class="mt-1 text-xs text-[var(--muted-foreground)]">จากรายการที่ติ๊กแล้ว</div>
+            <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums ${sumActualRemain >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">฿${fmt(sumActualRemain)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)]">รับ − จ่าย − ออม</div>
           </div>
-          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4">
+          <div class="col-span-2 sm:col-span-1 oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
             <div class="text-xs text-[var(--muted-foreground)]">คาดการณ์เหลือทั้งปี</div>
-            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums ${sumProjectedRemain >= 0 ? 'text-[var(--primary)]' : 'text-[var(--error)]'}">฿${fmt(sumProjectedRemain)}</div>
+            <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums ${sumProjectedRemain >= 0 ? 'text-[var(--primary)]' : 'text-[var(--error)]'}">฿${fmt(sumProjectedRemain)}</div>
             <div class="mt-1 text-xs text-[var(--muted-foreground)]">รวมแผนที่วางไว้ทั้งหมด</div>
           </div>
         </div>
@@ -1374,7 +1471,7 @@
             </div>
             <div class="flex items-center gap-3 text-xs text-[var(--muted-foreground)]">
               <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--success)]"></span>รายรับ</span>
-              <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--primary)]"></span>รายจ่าย</span>
+              <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--primary)]"></span>จ่าย+ออม</span>
             </div>
           </div>
           <div class="w-full overflow-x-auto">
@@ -1401,7 +1498,7 @@
                     <th class="text-left font-medium px-3 py-2.5">เดือน</th>
                     <th class="text-right font-medium px-3 py-2.5">รับแล้ว</th>
                     <th class="text-right font-medium px-3 py-2.5">จ่ายแล้ว</th>
-                    <th class="text-right font-medium px-3 py-2.5 text-[var(--primary)]">ออมสิน</th>
+                    <th class="text-right font-medium px-3 py-2.5 text-[var(--saving)]">ออม</th>
                     <th class="text-right font-medium px-3 py-2.5">ค้างจ่าย</th>
                     <th class="text-right font-medium px-3 py-2.5">เหลือจริง</th>
                   </tr>
@@ -1411,8 +1508,8 @@
                     <tr data-action="jump-month" data-month="${idx}" class="border-b border-[var(--card-border)] last:border-b-0 hover:bg-[var(--tint-soft)] cursor-pointer">
                       <td class="px-3 py-2.5 font-medium whitespace-nowrap">${THAI_MONTHS[idx]}</td>
                       <td class="px-3 py-2.5 text-right font-amount text-[var(--success)]">${fmt(s.incPaid)}</td>
-                      <td class="px-3 py-2.5 text-right font-amount">${fmt(s.expPaid)}</td>
-                      <td class="px-3 py-2.5 text-right font-amount ${s.aomsinPaid > 0 ? 'text-[var(--primary)] font-medium' : 'text-[var(--muted-foreground)]'}">${fmt(s.aomsinPaid)}</td>
+                      <td class="px-3 py-2.5 text-right font-amount">${fmt(s.spendPaid)}</td>
+                      <td class="px-3 py-2.5 text-right font-amount ${s.savPaid > 0 ? 'text-[var(--saving)] font-medium' : 'text-[var(--muted-foreground)]'}">${fmt(s.savPaid)}</td>
                       <td class="px-3 py-2.5 text-right font-amount ${s.expWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(s.expWait)}</td>
                       <td class="px-3 py-2.5 text-right font-amount font-semibold ${s.actualRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">${fmt(s.actualRemaining)}</td>
                     </tr>
@@ -1422,8 +1519,8 @@
                   <tr class="border-t border-[var(--border)] bg-[var(--tint-soft)] font-semibold">
                     <td class="px-3 py-2.5 whitespace-nowrap">รวมทั้งปี</td>
                     <td class="px-3 py-2.5 text-right font-amount text-[var(--success)]">${fmt(sumIncPaid)}</td>
-                    <td class="px-3 py-2.5 text-right font-amount">${fmt(sumExpPaid)}</td>
-                    <td class="px-3 py-2.5 text-right font-amount text-[var(--primary)]">${fmt(sumAomsinPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount">${fmt(sumSpendPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--saving)]">${fmt(sumSavPaid)}</td>
                     <td class="px-3 py-2.5 text-right font-amount ${sumExpWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(sumExpWait)}</td>
                     <td class="px-3 py-2.5 text-right font-amount ${sumActualRemain >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">${fmt(sumActualRemain)}</td>
                   </tr>
@@ -1432,33 +1529,66 @@
             </div>
           </section>
 
-          <section class="lg:col-span-5 oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
-            <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">
-              <h2 class="text-sm font-semibold">ยอดรวมตามหมวดหมู่ (ทั้งปี)</h2>
-              <span class="text-xs text-[var(--muted-foreground)]">จ่ายจริง / แผน</span>
-            </div>
-            <div class="p-4 space-y-3">
-              ${catList.length > 0 ? catList.map(c => {
-                const wPlan = Math.max(2, Math.round((c.planned / maxCat) * 100));
-                const wPaid = Math.round((c.paid / maxCat) * 100);
-                return `
-                  <div class="space-y-1">
-                    <div class="flex items-center justify-between text-xs gap-2">
-                      <span class="font-medium truncate">${esc(c.name)}${c.subNames && c.subNames.size > 1 ? ` <span class="font-normal text-[var(--muted-foreground)]">(รวม ${c.subNames.size} รายการ)</span>` : ''}</span>
-                      <span class="font-amount shrink-0">
-                        <strong class="text-[var(--foreground)]">฿${fmt(c.paid)}</strong>
-                        ${c.planned > c.paid ? `<span class="text-[var(--muted-foreground)]"> / ${fmt(c.planned)}</span>` : ''}
-                      </span>
+          <div class="lg:col-span-5 space-y-4">
+            <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+              <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-full bg-[var(--saving)]"></span>
+                  <h2 class="text-sm font-semibold">สรุปยอดออมทั้งปี</h2>
+                </div>
+                <span class="text-xs font-amount font-semibold text-[var(--saving)]">฿${fmt(sumSavPaid)}</span>
+              </div>
+              <div class="p-4 space-y-3">
+                ${savCatList.length > 0 ? savCatList.map((c, idx) => {
+                  const wPlan = c.planned > 0 ? Math.max(2, Math.round((c.planned / maxSavCat) * 100)) : 0;
+                  const wPaid = c.paid > 0 ? Math.round((c.paid / maxSavCat) * 100) : 0;
+                  return `
+                    <div class="space-y-1">
+                      <div class="flex items-center justify-between text-xs gap-2">
+                        <span class="font-medium truncate"><span class="text-[var(--muted-foreground)] font-normal mr-1 tabular-nums">${idx + 1}.</span>${esc(c.name)}</span>
+                        <span class="font-amount shrink-0">
+                          <strong class="${c.paid > 0 ? 'text-[var(--saving)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(c.paid)}</strong>
+                          ${c.planned > c.paid ? `<span class="text-[var(--muted-foreground)]"> / ${fmt(c.planned)}</span>` : ''}
+                        </span>
+                      </div>
+                      <div class="w-full h-2 rounded-full bg-[var(--secondary)] overflow-hidden relative">
+                        <div class="h-full rounded-full bg-[var(--saving)] opacity-25 absolute left-0 top-0" style="width: ${wPlan}%"></div>
+                        <div class="bg-[var(--saving)] h-full rounded-full absolute left-0 top-0" style="width: ${wPaid}%"></div>
+                      </div>
                     </div>
-                    <div class="w-full h-2 rounded-full bg-[var(--secondary)] overflow-hidden relative">
-                      <div class="h-full rounded-full bg-[var(--tint-primary)] absolute left-0 top-0" style="width: ${wPlan}%"></div>
-                      <div class="oros-bar h-full rounded-full absolute left-0 top-0" style="width: ${wPaid}%"></div>
+                  `;
+                }).join('') : '<div class="text-center text-xs text-[var(--muted-foreground)] py-3">ยังไม่มียอดออมในปีนี้</div>'}
+              </div>
+            </section>
+
+            <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+              <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">
+                <h2 class="text-sm font-semibold">ยอดรวมรายจ่ายตามหมวดหมู่ (ทั้งปี)</h2>
+                <span class="text-xs text-[var(--muted-foreground)]">จ่ายจริง / แผน</span>
+              </div>
+              <div class="p-4 space-y-3">
+                ${catList.length > 0 ? catList.map(c => {
+                  const wPlan = Math.max(2, Math.round((c.planned / maxCat) * 100));
+                  const wPaid = Math.round((c.paid / maxCat) * 100);
+                  return `
+                    <div class="space-y-1">
+                      <div class="flex items-center justify-between text-xs gap-2">
+                        <span class="font-medium truncate">${esc(c.name)}${c.subNames && c.subNames.size > 1 ? ` <span class="font-normal text-[var(--muted-foreground)]">(รวม ${c.subNames.size} รายการ)</span>` : ''}</span>
+                        <span class="font-amount shrink-0">
+                          <strong class="text-[var(--foreground)]">฿${fmt(c.paid)}</strong>
+                          ${c.planned > c.paid ? `<span class="text-[var(--muted-foreground)]"> / ${fmt(c.planned)}</span>` : ''}
+                        </span>
+                      </div>
+                      <div class="w-full h-2 rounded-full bg-[var(--secondary)] overflow-hidden relative">
+                        <div class="h-full rounded-full bg-[var(--tint-primary)] absolute left-0 top-0" style="width: ${wPlan}%"></div>
+                        <div class="oros-bar h-full rounded-full absolute left-0 top-0" style="width: ${wPaid}%"></div>
+                      </div>
                     </div>
-                  </div>
-                `;
-              }).join('') : '<div class="text-center text-xs text-[var(--muted-foreground)] py-4">ยังไม่มียอดรายจ่ายในปีนี้</div>'}
-            </div>
-          </section>
+                  `;
+                }).join('') : '<div class="text-center text-xs text-[var(--muted-foreground)] py-4">ยังไม่มียอดรายจ่ายในปีนี้</div>'}
+              </div>
+            </section>
+          </div>
         </div>
       `;
     }
@@ -1566,7 +1696,7 @@
                 </div>
                 <label class="flex items-center gap-2 text-xs text-[var(--foreground)] cursor-pointer pt-1">
                   <input type="checkbox" name="checked" ${it.checked ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4 rounded" />
-                  <span>${section === 'incomes' ? 'รับเงินเข้าบัญชีแล้ว' : 'จ่ายเงินจริงแล้ว'}</span>
+                  <span>${section === 'incomes' ? 'รับเงินเข้าบัญชีแล้ว' : (isSavingsItem(it) ? 'ออมแล้ว' : 'จ่ายเงินจริงแล้ว')}</span>
                 </label>
 
                 <div class="pt-3 border-t border-[var(--card-border)] flex items-center justify-between gap-2">
@@ -1613,14 +1743,15 @@
                 <h3 class="text-base font-semibold">เพิ่มรายการ · ${THAI_MONTHS[state.selectedMonth]} ${state.selectedYear.slice(-2)}</h3>
                 <button type="button" data-action="close-modal" class="p-1.5 rounded-lg text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">✕</button>
               </div>
-              <div class="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--secondary)] p-1 text-xs">
+              <div class="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--secondary)] p-1 text-xs">
                 <button type="button" data-action="switch-quick-add-section" data-section="expenses" class="py-2 rounded-lg font-semibold cursor-pointer ${sec === 'expenses' ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm' : 'text-[var(--muted-foreground)]'}">รายจ่าย</button>
-                <button type="button" data-action="switch-quick-add-section" data-section="incomes" class="py-2 rounded-lg font-semibold cursor-pointer ${sec === 'incomes' ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm' : 'text-[var(--muted-foreground)]'}">รายรับ</button>
+                <button type="button" data-action="switch-quick-add-section" data-section="savings" class="py-2 rounded-lg font-semibold cursor-pointer ${sec === 'savings' ? 'bg-[var(--card)] text-[var(--saving)] shadow-sm' : 'text-[var(--muted-foreground)]'}">ออม</button>
+                <button type="button" data-action="switch-quick-add-section" data-section="incomes" class="py-2 rounded-lg font-semibold cursor-pointer ${sec === 'incomes' ? 'bg-[var(--card)] text-[var(--success)] shadow-sm' : 'text-[var(--muted-foreground)]'}">รายรับ</button>
               </div>
               <form data-form="add-item" data-section="${sec}" class="space-y-3">
                 <div>
                   <label class="block text-xs text-[var(--muted-foreground)] mb-1">ชื่อรายการ</label>
-                  <input id="quick-add-name" name="name" type="text" required placeholder="${sec === 'incomes' ? 'เช่น โอทีพิเศษ, โบนัส' : 'เช่น ทำฟัน, ค่าไฟ, Shopee'}" class="w-full px-3 py-2.5 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
+                  <input id="quick-add-name" name="name" type="text" required placeholder="${sec === 'incomes' ? 'เช่น โอทีพิเศษ, โบนัส' : (sec === 'savings' ? 'เช่น สหกรณ์ออม, ออมสิน, สลาก' : 'เช่น ทำฟัน, ค่าไฟ, Shopee')}" class="w-full px-3 py-2.5 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
                 </div>
                 <div>
                   <label class="block text-xs text-[var(--muted-foreground)] mb-1">จำนวนเงิน (พิมพ์สูตรได้ เช่น 500+300)</label>
@@ -1628,7 +1759,7 @@
                 </div>
                 <label class="flex items-center gap-2.5 py-1 text-sm text-[var(--foreground)] cursor-pointer">
                   <input type="checkbox" name="checked" class="accent-[var(--primary)] w-5 h-5 rounded" />
-                  <span>${sec === 'incomes' ? 'ติ๊กเงินเข้าแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที'}</span>
+                  <span>${sec === 'incomes' ? 'ติ๊กเงินเข้าแล้วทันที' : (sec === 'savings' ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
                 </label>
                 <div class="pt-2 flex gap-2">
                   <button type="button" data-action="close-modal" class="flex-1 py-2.5 rounded-xl text-xs font-medium bg-[var(--secondary)] text-[var(--foreground)] cursor-pointer">ยกเลิก</button>
