@@ -181,10 +181,32 @@
               { id: uid(), name: 'กยศ', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'เงินกู้+shopee', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'อื่นๆ', checked: false, amount: 0, planned: 0, expr: '', note: '' },
-              { id: uid(), name: 'สหกรณ์ออม', checked: false, amount: 0, planned: 0, expr: '', note: '' }
+              { id: uid(), name: 'สหกรณ์ออม', checked: false, amount: 0, planned: 0, expr: '', note: '' },
+              { id: uid(), name: 'ออมสิน', checked: false, amount: 0, planned: 0, expr: '', note: '' }
             ],
         notes: ''
       }));
+    }
+
+    function ensureAomsinItems(yearsObj) {
+      if (!yearsObj || typeof yearsObj !== 'object') return;
+      for (const yr of Object.keys(yearsObj)) {
+        const months = yearsObj[yr];
+        if (!Array.isArray(months)) continue;
+        for (const m of months) {
+          if (!m || !Array.isArray(m.expenses)) continue;
+          const hasAomsin = m.expenses.some(it => String(it.name || '').trim() === 'ออมสิน');
+          if (!hasAomsin) {
+            const coopIdx = m.expenses.findIndex(it => String(it.name || '').trim().includes('สหกรณ์ออม'));
+            const item = { id: uid(), name: 'ออมสิน', checked: false, amount: 0, planned: 0, expr: '', note: '' };
+            if (coopIdx !== -1) {
+              m.expenses.splice(coopIdx + 1, 0, item);
+            } else {
+              m.expenses.push(item);
+            }
+          }
+        }
+      }
     }
 
     // Safe recursive-descent math expression evaluator (+, -, *, /, parentheses, decimals)
@@ -337,6 +359,7 @@
           const parsed = JSON.parse(saved);
           if (parsed && parsed.years && Object.keys(parsed.years).length > 0) {
             state.years = parsed.years;
+            ensureAomsinItems(state.years);
             state.selectedYear = parsed.selectedYear && parsed.years[parsed.selectedYear]
               ? parsed.selectedYear
               : Object.keys(parsed.years).sort()[0];
@@ -495,6 +518,7 @@
         const data = await gsheetGet(options.customUrl, options.customPin);
         if (data.years && Object.keys(data.years).length > 0) {
           state.years = data.years;
+          ensureAomsinItems(state.years);
           const yrs = Object.keys(state.years).sort();
           if (!state.years[state.selectedYear]) {
             state.selectedYear = yrs[0];
@@ -590,6 +614,7 @@
 
     function calcMonthStats(m) {
       let incPaid = 0, incWait = 0, expPaid = 0, expWait = 0;
+      let aomsinPaid = 0, aomsinPlan = 0;
       let incDoneCnt = 0, expDoneCnt = 0;
       for (const it of m.incomes) {
         if (it.checked) { incPaid += it.amount; incDoneCnt++; }
@@ -598,6 +623,10 @@
       for (const it of m.expenses) {
         if (it.checked) { expPaid += it.amount; expDoneCnt++; }
         else { expWait += it.amount; }
+        if (String(it.name || '').trim() === 'ออมสิน') {
+          aomsinPlan += it.amount;
+          if (it.checked) aomsinPaid += it.amount;
+        }
       }
       const actualRemaining = incPaid - expPaid;
       const totalInc = incPaid + incWait;
@@ -607,6 +636,7 @@
       return {
         incPaid, incWait, totalInc,
         expPaid, expWait, totalExp,
+        aomsinPaid, aomsinPlan,
         actualRemaining, projectedRemaining,
         incDoneCnt, incTotalCnt: m.incomes.length,
         expDoneCnt, expTotalCnt: m.expenses.length,
@@ -1251,13 +1281,14 @@
       const months = state.years[state.selectedYear];
       const stats = months.map(m => calcMonthStats(m));
 
-      let sumIncPaid = 0, sumIncWait = 0, sumExpPaid = 0, sumExpWait = 0;
+      let sumIncPaid = 0, sumIncWait = 0, sumExpPaid = 0, sumExpWait = 0, sumAomsinPaid = 0;
       const catTotals = {};
       for (let i = 0; i < 12; i++) {
         sumIncPaid += stats[i].incPaid;
         sumIncWait += stats[i].incWait;
         sumExpPaid += stats[i].expPaid;
         sumExpWait += stats[i].expWait;
+        sumAomsinPaid += stats[i].aomsinPaid;
         for (const it of months[i].expenses) {
           const val = it.amount;
           if (val <= 0) continue;
@@ -1370,6 +1401,7 @@
                     <th class="text-left font-medium px-3 py-2.5">เดือน</th>
                     <th class="text-right font-medium px-3 py-2.5">รับแล้ว</th>
                     <th class="text-right font-medium px-3 py-2.5">จ่ายแล้ว</th>
+                    <th class="text-right font-medium px-3 py-2.5 text-[var(--primary)]">ออมสิน</th>
                     <th class="text-right font-medium px-3 py-2.5">ค้างจ่าย</th>
                     <th class="text-right font-medium px-3 py-2.5">เหลือจริง</th>
                   </tr>
@@ -1380,11 +1412,22 @@
                       <td class="px-3 py-2.5 font-medium whitespace-nowrap">${THAI_MONTHS[idx]}</td>
                       <td class="px-3 py-2.5 text-right font-amount text-[var(--success)]">${fmt(s.incPaid)}</td>
                       <td class="px-3 py-2.5 text-right font-amount">${fmt(s.expPaid)}</td>
+                      <td class="px-3 py-2.5 text-right font-amount ${s.aomsinPaid > 0 ? 'text-[var(--primary)] font-medium' : 'text-[var(--muted-foreground)]'}">${fmt(s.aomsinPaid)}</td>
                       <td class="px-3 py-2.5 text-right font-amount ${s.expWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(s.expWait)}</td>
                       <td class="px-3 py-2.5 text-right font-amount font-semibold ${s.actualRemaining >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">${fmt(s.actualRemaining)}</td>
                     </tr>
                   `).join('')}
                 </tbody>
+                <tfoot>
+                  <tr class="border-t border-[var(--border)] bg-[var(--tint-soft)] font-semibold">
+                    <td class="px-3 py-2.5 whitespace-nowrap">รวมทั้งปี</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--success)]">${fmt(sumIncPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount">${fmt(sumExpPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--primary)]">${fmt(sumAomsinPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount ${sumExpWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(sumExpWait)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount ${sumActualRemain >= 0 ? 'text-[var(--foreground)]' : 'text-[var(--error)]'}">${fmt(sumActualRemain)}</td>
+                  </tr>
+                </tfoot>
               </table>
             </div>
           </section>
