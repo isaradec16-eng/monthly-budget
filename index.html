@@ -2220,8 +2220,8 @@
           </div>
 
           <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] px-3 py-2.5 text-right space-y-0.5">
-            <div class="text-xs text-[var(--muted-foreground)] font-mono truncate min-h-[1.1rem]">${esc(calcPrettyExpr(calcState.expr)) || '0'}</div>
-            <div class="text-2xl font-bold font-heading tabular-nums truncate ${calcState.error ? 'text-[var(--error)]' : 'text-[var(--foreground)]'}">
+            <div id="calc-expr-el" class="text-xs text-[var(--muted-foreground)] font-mono truncate min-h-[1.1rem]">${esc(calcPrettyExpr(calcState.expr)) || '0'}</div>
+            <div id="calc-val-el" class="text-2xl font-bold font-heading tabular-nums truncate ${calcState.error ? 'text-[var(--error)]' : 'text-[var(--foreground)]'}">
               ${calcState.error ? 'Error' : fmt(ev.value)}
             </div>
           </div>
@@ -2232,7 +2232,7 @@
               if (kind === 'muted') cls = 'bg-[var(--secondary)] hover:bg-[var(--accent)] text-[var(--muted-foreground)]';
               if (kind === 'op') cls = 'bg-[var(--tint-primary)] hover:bg-[var(--accent)] text-[var(--primary)] font-bold';
               if (kind === 'eq') cls = 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold shadow-sm';
-              return `<button type="button" data-calc-key="${val}" class="h-11 rounded-xl text-base font-heading cursor-pointer active:scale-95 transition-transform ${cls}">${label}</button>`;
+              return `<button type="button" data-calc-key="${val}" class="h-11 rounded-xl text-base font-heading cursor-pointer active:scale-95 transition-transform select-none ${cls}">${label}</button>`;
             }).join('')}
           </div>
         </div>
@@ -2244,7 +2244,7 @@
           data-calc="toggle"
           aria-label="${calcState.open ? 'ปิดเครื่องคิดเลข' : 'เปิดเครื่องคิดเลข'}"
           title="เครื่องคิดเลข"
-          class="fixed right-4 bottom-20 sm:right-6 sm:bottom-6 z-50 w-12 h-12 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-lg hover:opacity-95 active:scale-95 transition-all flex items-center justify-center cursor-pointer"
+          class="fixed right-4 bottom-20 sm:right-6 sm:bottom-6 z-50 w-12 h-12 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-lg hover:opacity-95 active:scale-95 transition-all flex items-center justify-center cursor-pointer select-none"
         >
           ${calcState.open
             ? '<span class="text-lg font-bold leading-none">✕</span>'
@@ -2253,6 +2253,19 @@
       `;
 
       root.innerHTML = panelHtml + fabHtml;
+    }
+
+    function updateCalcDisplay() {
+      const exprEl = document.getElementById('calc-expr-el');
+      const valEl = document.getElementById('calc-val-el');
+      if (!exprEl || !valEl) {
+        renderCalculator();
+        return;
+      }
+      const ev = calcEvalDisplay();
+      exprEl.textContent = calcPrettyExpr(calcState.expr) || '0';
+      valEl.textContent = calcState.error ? 'Error' : fmt(ev.value);
+      valEl.className = 'text-2xl font-bold font-heading tabular-nums truncate ' + (calcState.error ? 'text-[var(--error)]' : 'text-[var(--foreground)]');
     }
 
     function handleCalcKey(k) {
@@ -2288,7 +2301,7 @@
         if (calcState.expr === '0' && k !== '.') calcState.expr = k === '00' ? '0' : k;
         else calcState.expr += k;
       }
-      renderCalculator();
+      updateCalcDisplay();
     }
 
     document.addEventListener('click', (e) => {
