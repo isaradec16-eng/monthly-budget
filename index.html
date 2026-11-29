@@ -2222,9 +2222,10 @@
               <div class="flex flex-wrap items-center gap-2">
                 <h2 class="text-base font-bold font-heading">ใบเสร็จรับเงิน & สลิปค่าใช้จ่าย</h2>
                 ${autoBadge}
+                <span class="inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-primary)] text-[var(--primary)] font-medium">ตัดรอบวันที่ ${st.cutoffDay || 25}</span>
               </div>
               <p class="text-xs text-[var(--muted-foreground)]">
-                ซิงค์จากแท็บ <code>ใบเสร็จ</code> และโฟลเดอร์ Google Drive <strong>"ใบเสร็จ-ค่าใช้จ่าย"</strong> · แยก <strong>ค่าอาหาร</strong> (จำเป็น) และ <strong>อื่นๆ</strong> อัตโนมัติ
+                ซิงค์จากแท็บ <code>ใบเสร็จ</code> และโฟลเดอร์ Google Drive <strong>"ใบเสร็จ-ค่าใช้จ่าย"</strong> · ใบเสร็จตั้งแต่วันที่ ${st.cutoffDay || 25} ปัดเป็นรายจ่ายเดือนถัดไปอัตโนมัติ
                 ${st.lastScanTime ? ' · สแกนล่าสุด ' + esc(st.lastScanTime) : ''}
               </p>
             </div>

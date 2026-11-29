@@ -33,6 +33,7 @@ const FALLBACK_SPREADSHEET_ID = '1075Sz1wFQmMm5IXeVJjrHyRV4OHdiOxYw78sIFuR8IU';
 
 // ค่าเริ่มต้นสำหรับระบบสแกนใบเสร็จจาก Google Drive
 const DEFAULT_RECEIPT_FOLDER_ID = '1YhxlMWEi4cG42be900g-PNoxNxSoAD9z';
+const DEFAULT_RECEIPT_CUTOFF_DAY = 25; // ตัดรอบบัญชีวันที่ 25: ใบเสร็จตั้งแต่วันที่ 25 เป็นต้นไปจะถูกนับเป็นรายจ่ายของเดือนถัดไป
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const RECEIPT_SHEET_NAME = 'ใบเสร็จ';
 const RECEIPT_MAX_FILES_PER_RUN = 8;
@@ -105,6 +106,7 @@ function onOpen() {
       .addSeparator()
       .addItem('🔑 ตั้งค่า Gemini API Key', 'promptSetGeminiApiKey')
       .addItem('📁 ตั้งค่า Google Drive Folder ID', 'promptSetReceiptFolderId')
+      .addItem('📅 ตั้งค่าวันตัดรอบใบเสร็จ (เริ่มต้นวันที่ 25)', 'promptSetReceiptCutoffDay')
       .addSeparator()
       .addItem('⏰ เปิดระบบสแกนอัตโนมัติ (ทุก 10 นาที)', 'setupReceiptTrigger')
       .addItem('⏹️ ปิดระบบสแกนอัตโนมัติ', 'removeReceiptTriggers')
@@ -114,11 +116,32 @@ function onOpen() {
 
 function getReceiptConfig() {
   const props = PropertiesService.getScriptProperties();
+  const rawCut = parseInt(String(props.getProperty('RECEIPT_CUTOFF_DAY') || ''), 10);
+  const cutoffDay = (rawCut >= 1 && rawCut <= 31) ? rawCut : DEFAULT_RECEIPT_CUTOFF_DAY;
   return {
     apiKey: String(props.getProperty('GEMINI_API_KEY') || '').trim(),
     folderId: String(props.getProperty('RECEIPT_FOLDER_ID') || DEFAULT_RECEIPT_FOLDER_ID).trim(),
-    model: String(props.getProperty('GEMINI_MODEL') || DEFAULT_GEMINI_MODEL).trim()
+    model: String(props.getProperty('GEMINI_MODEL') || DEFAULT_GEMINI_MODEL).trim(),
+    cutoffDay: cutoffDay
   };
+}
+
+function promptSetReceiptCutoffDay() {
+  const ui = SpreadsheetApp.getUi();
+  const cfg = getReceiptConfig();
+  const res = ui.prompt(
+    'ตั้งค่าวันตัดรอบใบเสร็จ',
+    'กรอกวันที่เริ่มตัดรอบไปเดือนถัดไป (1-31)\nเช่น 25 = ใบเสร็จตั้งแต่วันที่ 25 พ.ย. เป็นต้นไปจะนับเป็นรายจ่ายของเดือน ธ.ค.\nค่าปัจจุบัน: วันที่ ' + cfg.cutoffDay,
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  const d = parseInt(String(res.getResponseText() || '').trim(), 10);
+  if (!(d >= 1 && d <= 31)) {
+    ui.alert('กรุณากรอกตัวเลขวันที่ระหว่าง 1 ถึง 31');
+    return;
+  }
+  PropertiesService.getScriptProperties().setProperty('RECEIPT_CUTOFF_DAY', String(d));
+  ui.alert('บันทึกวันตัดรอบใบเสร็จเป็นวันที่ ' + d + ' เรียบร้อยแล้ว');
 }
 
 function hasReceiptTrigger() {
@@ -671,10 +694,24 @@ function normalizeIsoDate(rawDate, fallbackDate) {
   return Utilities.formatDate(d, TIMEZONE, 'yyyy-MM-dd');
 }
 
-function parseDateParts(isoDate) {
+function parseDateParts(isoDate, cutoffDay) {
   const parts = String(isoDate).split('-');
-  const yrAD = parseInt(parts[0], 10) || new Date().getFullYear();
-  const monthIdx = Math.max(0, Math.min(11, (parseInt(parts[1], 10) || 1) - 1));
+  let yrAD = parseInt(parts[0], 10) || new Date().getFullYear();
+  let monthIdx = Math.max(0, Math.min(11, (parseInt(parts[1], 10) || 1) - 1));
+  const day = parseInt(parts[2], 10) || 1;
+  const cut = (typeof cutoffDay === 'number' && cutoffDay >= 1 && cutoffDay <= 31) ? cutoffDay : DEFAULT_RECEIPT_CUTOFF_DAY;
+
+  // ตัดรอบบัญชีวันที่ 25: หากวันที่ >= cut ให้ปัดเป็นรายจ่ายของเดือนถัดไป (ข้ามปี พ.ศ. ให้อัตโนมัติ)
+  let rolledOver = false;
+  if (day >= cut) {
+    monthIdx += 1;
+    if (monthIdx > 11) {
+      monthIdx = 0;
+      yrAD += 1;
+    }
+    rolledOver = true;
+  }
+
   const yrBE = yrAD + 543;
   const shortBE = String(yrBE).slice(-2);
   return {
@@ -682,7 +719,9 @@ function parseDateParts(isoDate) {
     yearBE: String(yrBE),
     shortBE: shortBE,
     monthIndex: monthIdx,
-    monthThai: THAI_MONTHS_SHORT[monthIdx] + ' ' + shortBE
+    monthThai: THAI_MONTHS_SHORT[monthIdx] + ' ' + shortBE,
+    day: day,
+    rolledOver: rolledOver
   };
 }
 
@@ -890,6 +929,7 @@ function postReceiptTotalToYearSheet(ss, yearBE, monthIndex, targetRow, addAmoun
   const r = slot.expStartRow + matchIdx;
   const chkCell = sheet.getRange(r, slot.colStart);
   const valCell = sheet.getRange(r, slot.colStart + 2);
+  const curChecked = chkCell.getValue() === true || String(chkCell.getValue()).toUpperCase() === 'TRUE';
   const curFormula = String(valCell.getFormula() || '').trim();
   const curVal = parseNumber(valCell.getValue());
   const amtStr = formatAmountForFormula(Math.abs(amt));
@@ -904,7 +944,11 @@ function postReceiptTotalToYearSheet(ss, yearBE, monthIndex, targetRow, addAmoun
     valCell.setValue(amt);
   }
 
-  chkCell.setValue(true);
+  // หากเดิมช่องว่างอยู่ (ยังไม่มีงบตั้งต้นที่ยังไม่ติ๊ก) ให้ติ๊กจ่ายแล้วอัตโนมัติ
+  // แต่หากมีงบตั้งต้นรายเดือนวางไว้และยังไม่ติ๊ก (เช่น ค่าอาหาร 6,000) ให้คงสถานะติ๊กเดิมไว้
+  if (curVal === 0 || curChecked) {
+    chkCell.setValue(true);
+  }
 
   // บันทึก note ต่อท้ายใน AppSyncMeta เพื่อให้เห็นรายละเอียดในเว็บแอปด้วย
   if (shortNote) {
@@ -919,7 +963,8 @@ function postReceiptTotalToYearSheet(ss, yearBE, monthIndex, targetRow, addAmoun
     writeMetaEntry(ss, metaKey, meta);
   }
 
-  return { ok: true, status: 'ลงแท็บ ' + found.sheetName + ' แล้ว' };
+  const mShort = THAI_MONTHS_SHORT[monthIndex] + ' ' + String(yearBE).slice(-2);
+  return { ok: true, status: 'ลงแท็บ ' + found.sheetName + ' (' + mShort + ') แล้ว' };
 }
 
 /**
@@ -992,7 +1037,7 @@ function scanDriveReceipts(opts) {
         }
 
         const isoDate = normalizeIsoDate(parsed.date, file.getDateCreated());
-        const dParts = parseDateParts(isoDate);
+        const dParts = parseDateParts(isoDate, cfg.cutoffDay);
         const store = String(parsed.store || fileName).trim();
         const paymentMethod = String(parsed.paymentMethod || 'ไม่ระบุ').trim();
         const items = reconcileReceiptItems(parsed);
@@ -1014,7 +1059,7 @@ function scanDriveReceipts(opts) {
         for (let g = 0; g < groupKeys.length; g++) {
           const target = groupKeys[g];
           const grpAmt = Math.round(groupedTotals[target] * 100) / 100;
-          const noteStr = 'ใบเสร็จ ' + isoDate.slice(8, 10) + '/' + isoDate.slice(5, 7) + ' ' + store + ' (' + formatAmountForFormula(grpAmt) + ' บ.)';
+          const noteStr = 'ใบเสร็จ ' + isoDate.slice(8, 10) + '/' + isoDate.slice(5, 7) + ' ' + store + ' (' + formatAmountForFormula(grpAmt) + ' บ.' + (dParts.rolledOver ? ' ตัดรอบวันที่ ' + cfg.cutoffDay : '') + ')';
           const postRes = postReceiptTotalToYearSheet(ss, dParts.yearBE, dParts.monthIndex, target, grpAmt, noteStr);
           statusMap[target] = postRes.status;
         }
@@ -1091,6 +1136,7 @@ function buildReceiptStatusPayload(metaMap) {
     folderUrl: 'https://drive.google.com/drive/folders/' + cfg.folderId,
     hasApiKey: Boolean(cfg.apiKey),
     model: cfg.model,
+    cutoffDay: cfg.cutoffDay,
     triggerEnabled: hasReceiptTrigger(),
     lastScanTime: st.lastScanTime || '',
     lastScanSummary: st.lastScanSummary || ''
