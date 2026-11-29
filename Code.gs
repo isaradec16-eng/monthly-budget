@@ -28,6 +28,9 @@ const YEAR_SHEETS = [
 // (ไม่บังคับ) ตั้งรหัสผ่าน PIN เพื่อความปลอดภัย เช่น '1234' (ปล่อยว่างไว้หากไม่ต้องการ)
 const API_PIN = '';
 
+// รหัส Google Sheet สำรอง (ช่วยให้ Trigger อัตโนมัติเปิดชีตได้เสมอ)
+const FALLBACK_SPREADSHEET_ID = '1075Sz1wFQmMm5IXeVJjrHyRV4OHdiOxYw78sIFuR8IU';
+
 // ค่าเริ่มต้นสำหรับระบบสแกนใบเสร็จจาก Google Drive
 const DEFAULT_RECEIPT_FOLDER_ID = '1YhxlMWEi4cG42be900g-PNoxNxSoAD9z';
 const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
@@ -82,6 +85,13 @@ function parseNumber(val) {
 function formatAmountForFormula(n) {
   const rounded = Math.round(Number(n) * 100) / 100;
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function getTargetSpreadsheet() {
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) return active;
+  if (FALLBACK_SPREADSHEET_ID) return SpreadsheetApp.openById(FALLBACK_SPREADSHEET_ID);
+  throw new Error('ไม่สามารถเปิด Google Sheet ได้');
 }
 
 /**
@@ -930,7 +940,7 @@ function scanDriveReceipts(opts) {
       };
     }
 
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ss = getTargetSpreadsheet();
     const receiptSheet = getOrCreateReceiptSheet(ss);
     const seenIds = getProcessedReceiptIds(receiptSheet);
 
@@ -1095,7 +1105,7 @@ function doGet(e) {
     if (!isAuthorized(params.pin)) {
       return jsonResponse({ ok: false, error: 'รหัส PIN ไม่ถูกต้อง' });
     }
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ss = getTargetSpreadsheet();
     const yearSheets = resolveYearSheets(ss);
     if (yearSheets.length === 0) {
       return jsonResponse({ ok: false, error: 'ไม่พบแท็บข้อมูล (ตรวจสอบชื่อแท็บใน YEAR_SHEETS)' });
@@ -1132,7 +1142,7 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: 'รหัส PIN ไม่ถูกต้อง' });
     }
 
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ss = getTargetSpreadsheet();
     const action = body.action;
 
     if (action === 'scan_receipts') {
