@@ -1,19 +1,21 @@
 /**
- * Google Apps Script API สำหรับ "แผนการเงินรายเดือน" (ซิงค์ 2 ทางกับ Google Sheets)
+ * Google Apps Script API สำหรับ "แผนการเงินรายเดือน" (ซิงค์ 2 ทางกับ Google Sheets + สแกนใบเสร็จอัตโนมัติจาก Google Drive)
  *
- * เชื่อมตรงกับชีตเดิมของคุณ ("69Detal" สำหรับปี 2569 และ "70" สำหรับปี 2570 รวมถึงชีตปีใหม่เช่น "71")
- * โดยไม่กระทบสูตรเดิม (=SUMIF, เหลือ, รอเข้า, ยอดจ่ายทั้งหมด, ยอดค้างจ่าย)
+ * ความสามารถหลัก:
+ * 1. ซิงค์ 2 ทางกับแท็บปี ("69", "70", "71", ...) โดยตรวจจับจำนวนแถวรายจ่ายอัตโนมัติ (รองรับทั้ง 12 แถว และ 13+ แถวที่มี "ค่าอาหาร")
+ * 2. อ่านไฟล์รูปภาพ/PDF สลิปและใบเสร็จจากโฟลเดอร์ Google Drive อัตโนมัติด้วย Gemini Vision API
+ * 3. แจกแจงรายละเอียดลงแท็บ "ใบเสร็จ" พร้อมลิงก์ไฟล์ และบวกยอดเข้าแถว "ค่าอาหาร" / "อื่นๆ" / "ค่าน้ำมัน" ในแท็บปีให้อัตโนมัติ
+ * 4. กันการอ่านซ้ำด้วย Drive File ID + Script Lock + ตั้ง Trigger ทำงานอัตโนมัติทุก 10 นาทีได้จากเมนูในชีต
  *
- * วิธีติดตั้งใน Google Sheets:
+ * วิธีติดตั้ง / อัปเดตใน Google Sheets:
  * 1. เปิด Google Sheet ของคุณ → เมนู ส่วนขยาย (Extensions) → Apps Script
- * 2. ลบโค้ดเดิมทั้งหมด แล้ววางโค้ดนี้ลงไป แล้วกดบันทึก (Ctrl+S)
- * 3. กดปุ่ม "ทำให้ใช้งานได้" (Deploy) มุมขวาบน → "การทำให้ใช้งานได้รายการใหม่" (New deployment)
- * 4. เลือกประเภทเป็น "เว็บแอป" (Web app)
- *    - คำอธิบาย: Monthly Budget 2-Way Sync
+ * 2. วางโค้ดนี้แทนที่โค้ดเดิมทั้งหมด แล้วกดบันทึก (Ctrl+S)
+ * 3. รีเฟรชหน้า Google Sheet จะมีเมนู "🧾 ใบเสร็จอัตโนมัติ" ขึ้นมาด้านบน
+ *    - กด "🔑 ตั้งค่า Gemini API Key" แล้วใส่ API Key (ขอฟรีได้ที่ https://aistudio.google.com/apikey)
+ *    - กด "⏰ เปิดระบบสแกนอัตโนมัติ (ทุก 10 นาที)"
+ * 4. กด "ทำให้ใช้งานได้" (Deploy) → "จัดการการทำให้ใช้งานได้" (Manage deployments) → แก้ไขเป็นเวอร์ชันใหม่ (หรือ New deployment)
  *    - ดำเนินการในฐานะ (Execute as): ฉัน (Me)
  *    - ผู้ที่มีสิทธิ์เข้าถึง (Who has access): ทุกคน (Anyone)
- * 5. กด "ทำให้ใช้งานได้" (Deploy) และกดอนุญาตสิทธิ์ (Authorize access)
- * 6. คัดลอก "URL ของเว็บแอป" (ลงท้ายด้วย /exec) ไปวางในเมนู "เชื่อม Sheet" ของเว็บแอป
  */
 
 // จับคู่ปี พ.ศ. กับชื่อแท็บใน Google Sheet ของคุณ (แก้ชื่อแท็บได้ที่นี่)
@@ -26,14 +28,36 @@ const YEAR_SHEETS = [
 // (ไม่บังคับ) ตั้งรหัสผ่าน PIN เพื่อความปลอดภัย เช่น '1234' (ปล่อยว่างไว้หากไม่ต้องการ)
 const API_PIN = '';
 
+// ค่าเริ่มต้นสำหรับระบบสแกนใบเสร็จจาก Google Drive
+const DEFAULT_RECEIPT_FOLDER_ID = '1YhxlMWEi4cG42be900g-PNoxNxSoAD9z';
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const RECEIPT_SHEET_NAME = 'ใบเสร็จ';
+const RECEIPT_MAX_FILES_PER_RUN = 8;
+const RECEIPT_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
+const SUPPORTED_RECEIPT_MIMES = [
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+  'application/pdf'
+];
+
 const META_SHEET_NAME = 'AppSyncMeta';
 const ESSENTIAL_CONFIG_KEY = 'config_essential';
+const RECEIPT_STATUS_KEY = 'receipt_scan_status';
 const TIMEZONE = 'Asia/Bangkok';
 const PURE_MATH_RE = /^=[0-9+\-*/().\s]+$/;
 
 const THAI_MONTHS = [
   'มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
   'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'
+];
+
+const THAI_MONTHS_SHORT = [
+  'ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.',
+  'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'
 ];
 
 function jsonResponse(obj) {
@@ -53,6 +77,140 @@ function parseNumber(val) {
   const cleaned = String(val).replace(/,/g, '').trim();
   const n = parseFloat(cleaned);
   return isFinite(n) ? Math.round(n * 100) / 100 : 0;
+}
+
+function formatAmountForFormula(n) {
+  const rounded = Math.round(Number(n) * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/**
+ * เมนูใน Google Sheets สำหรับตั้งค่าและรันระบบอ่านใบเสร็จอัตโนมัติ
+ */
+function onOpen() {
+  try {
+    SpreadsheetApp.getUi()
+      .createMenu('🧾 ใบเสร็จอัตโนมัติ')
+      .addItem('🔍 สแกนใบเสร็จใหม่จาก Drive ทันที', 'manualScanFromMenu')
+      .addSeparator()
+      .addItem('🔑 ตั้งค่า Gemini API Key', 'promptSetGeminiApiKey')
+      .addItem('📁 ตั้งค่า Google Drive Folder ID', 'promptSetReceiptFolderId')
+      .addSeparator()
+      .addItem('⏰ เปิดระบบสแกนอัตโนมัติ (ทุก 10 นาที)', 'setupReceiptTrigger')
+      .addItem('⏹️ ปิดระบบสแกนอัตโนมัติ', 'removeReceiptTriggers')
+      .addToUi();
+  } catch (e) {}
+}
+
+function getReceiptConfig() {
+  const props = PropertiesService.getScriptProperties();
+  return {
+    apiKey: String(props.getProperty('GEMINI_API_KEY') || '').trim(),
+    folderId: String(props.getProperty('RECEIPT_FOLDER_ID') || DEFAULT_RECEIPT_FOLDER_ID).trim(),
+    model: String(props.getProperty('GEMINI_MODEL') || DEFAULT_GEMINI_MODEL).trim()
+  };
+}
+
+function hasReceiptTrigger() {
+  try {
+    const triggers = ScriptApp.getProjectTriggers();
+    for (let i = 0; i < triggers.length; i++) {
+      if (triggers[i].getHandlerFunction() === 'scanDriveReceipts') return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function promptSetGeminiApiKey() {
+  const ui = SpreadsheetApp.getUi();
+  const cfg = getReceiptConfig();
+  const res = ui.prompt(
+    'ตั้งค่า Gemini API Key',
+    'กรอก Gemini API Key (ขอฟรีได้ที่ https://aistudio.google.com/apikey)\n' +
+    (cfg.apiKey ? 'สถานะปัจจุบัน: ตั้งค่าไว้แล้ว (กรอกใหม่เพื่อเปลี่ยน)' : 'สถานะปัจจุบัน: ยังไม่ได้ตั้งค่า'),
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  const key = String(res.getResponseText() || '').trim();
+  if (!key) {
+    ui.alert('ยกเลิก: ไม่ได้กรอก API Key');
+    return;
+  }
+  PropertiesService.getScriptProperties().setProperty('GEMINI_API_KEY', key);
+  ui.alert('บันทึก Gemini API Key เรียบร้อยแล้ว!\nสามารถกด "🔍 สแกนใบเสร็จใหม่จาก Drive ทันที" หรือ "⏰ เปิดระบบสแกนอัตโนมัติ" ได้เลย');
+}
+
+function promptSetReceiptFolderId() {
+  const ui = SpreadsheetApp.getUi();
+  const cfg = getReceiptConfig();
+  const res = ui.prompt(
+    'ตั้งค่า Google Drive Folder ID',
+    'วาง Folder ID หรือ URL โฟลเดอร์ Google Drive ที่เก็บใบเสร็จ\nค่าปัจจุบัน: ' + cfg.folderId,
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  let val = String(res.getResponseText() || '').trim();
+  const m = val.match(/folders\/([a-zA-Z0-9_-]+)/);
+  if (m) val = m[1];
+  if (!val) {
+    ui.alert('ยกเลิก: Folder ID ว่างเปล่า');
+    return;
+  }
+  PropertiesService.getScriptProperties().setProperty('RECEIPT_FOLDER_ID', val);
+  ui.alert('บันทึก Folder ID ใหม่เรียบร้อยแล้ว:\n' + val);
+}
+
+function setupReceiptTrigger() {
+  removeReceiptTriggers(true);
+  ScriptApp.newTrigger('scanDriveReceipts')
+    .timeBased()
+    .everyMinutes(10)
+    .create();
+  try {
+    SpreadsheetApp.getUi().alert(
+      'เปิดระบบสแกนใบเสร็จอัตโนมัติแล้ว!\n' +
+      'ระบบจะตรวจสอบโฟลเดอร์ Drive ทุก 10 นาที หากมีไฟล์รูปภาพหรือ PDF ใหม่ จะอ่านรายละเอียดลงแท็บ "ใบเสร็จ" และอัปเดตแท็บปีให้อัตโนมัติ'
+    );
+  } catch (e) {}
+}
+
+function removeReceiptTriggers(silent) {
+  const triggers = ScriptApp.getProjectTriggers();
+  let removed = 0;
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'scanDriveReceipts') {
+      ScriptApp.deleteTrigger(triggers[i]);
+      removed++;
+    }
+  }
+  if (!silent) {
+    try {
+      SpreadsheetApp.getUi().alert(
+        removed > 0 ? 'ปิดระบบสแกนอัตโนมัติเรียบร้อยแล้ว' : 'ไม่มีระบบสแกนอัตโนมัติที่เปิดอยู่'
+      );
+    } catch (e) {}
+  }
+}
+
+function manualScanFromMenu() {
+  const ui = SpreadsheetApp.getUi();
+  const res = scanDriveReceipts({ source: 'menu' });
+  if (!res.ok) {
+    ui.alert('ไม่สามารถสแกนใบเสร็จได้:\n' + res.error);
+    return;
+  }
+  if (res.processedFiles === 0 && res.errors.length === 0) {
+    ui.alert('ตรวจสอบโฟลเดอร์แล้ว ไม่พบไฟล์ใบเสร็จใหม่ (ข้ามไฟล์ที่เคยอ่านแล้ว ' + res.skippedFiles + ' ไฟล์)');
+    return;
+  }
+  let msg = 'สแกนใบเสร็จเรียบร้อย!\n' +
+    '- ไฟล์ใหม่ที่อ่านสำเร็จ: ' + res.processedFiles + ' ไฟล์\n' +
+    '- เพิ่มรายการสินค้า: ' + res.addedItems + ' รายการ\n' +
+    '- ยอดรวมที่เพิ่ม: ' + res.totalAdded.toFixed(2) + ' บาท';
+  if (res.errors.length > 0) {
+    msg += '\n\nพบข้อผิดพลาดบางไฟล์:\n- ' + res.errors.join('\n- ');
+  }
+  ui.alert(msg);
 }
 
 /**
@@ -96,11 +254,13 @@ function resolveYearSheets(ss) {
 }
 
 /**
- * ตรวจจับตำแหน่งแถว/คอลัมน์ของทั้ง 12 เดือนในแท็บอัตโนมัติ (รองรับทั้ง 69Detal และ 70)
+ * ตรวจจับตำแหน่งแถว/คอลัมน์ และจำนวนแถวรายจ่ายของทั้ง 12 เดือนอัตโนมัติ
+ * รองรับทั้งแท็บเดิม 12 แถว และแท็บที่เพิ่มแถวใหม่ (เช่น "ค่าอาหาร" เป็น 13+ แถว)
  */
 function detectMonthSlots(sheet) {
-  const lastRow = Math.max(sheet.getLastRow(), 52);
+  const lastRow = Math.max(sheet.getLastRow(), 55);
   const colA = sheet.getRange(1, 1, lastRow, 1).getDisplayValues();
+  const colCFormulas = sheet.getRange(1, 3, lastRow, 1).getFormulas();
   let block1Row = 1;
   let block2Row = 26;
 
@@ -110,6 +270,27 @@ function detectMonthSlots(sheet) {
     if (txt.indexOf('กันยายน') !== -1) block2Row = r + 1;
   }
 
+  function detectBlockExpRange(hdrRow) {
+    const defaultStart = hdrRow + 11;
+    const defaultCount = 12;
+    const sumRowIdx = hdrRow + 7 - 1; // 0-indexed row of "ยอดจ่ายทั้งหมด"
+    if (sumRowIdx >= 0 && sumRowIdx < colCFormulas.length) {
+      const f = String(colCFormulas[sumRowIdx][0] || '');
+      const m = f.match(/A(\d+):A(\d+)/i);
+      if (m) {
+        const s = parseInt(m[1], 10);
+        const e = parseInt(m[2], 10);
+        if (s > hdrRow && e >= s && (e - s + 1) <= 30) {
+          return { expStartRow: s, expCount: e - s + 1 };
+        }
+      }
+    }
+    return { expStartRow: defaultStart, expCount: defaultCount };
+  }
+
+  const b1Exp = detectBlockExpRange(block1Row);
+  const b2Exp = detectBlockExpRange(block2Row);
+
   const slots = [];
   for (let m = 0; m < 8; m++) {
     slots.push({
@@ -118,10 +299,10 @@ function detectMonthSlots(sheet) {
       colStart: 1 + m * 3,
       incStartRow: block1Row + 4,
       incCount: 3,
-      expStartRow: block1Row + 11,
-      expCount: 12,
-      noteStartRow: block1Row + 23,
-      noteEndRow: Math.max(block1Row + 23, block2Row - 2)
+      expStartRow: b1Exp.expStartRow,
+      expCount: b1Exp.expCount,
+      noteStartRow: b1Exp.expStartRow + b1Exp.expCount,
+      noteEndRow: Math.max(b1Exp.expStartRow + b1Exp.expCount, block2Row - 2)
     });
   }
   for (let m = 8; m < 12; m++) {
@@ -131,10 +312,10 @@ function detectMonthSlots(sheet) {
       colStart: 1 + (m - 8) * 3,
       incStartRow: block2Row + 4,
       incCount: 3,
-      expStartRow: block2Row + 11,
-      expCount: 12,
-      noteStartRow: block2Row + 23,
-      noteEndRow: Math.min(lastRow, block2Row + 32)
+      expStartRow: b2Exp.expStartRow,
+      expCount: b2Exp.expCount,
+      noteStartRow: b2Exp.expStartRow + b2Exp.expCount,
+      noteEndRow: Math.min(lastRow, b2Exp.expStartRow + b2Exp.expCount + 10)
     });
   }
   return slots;
@@ -386,6 +567,528 @@ function writeMonthToSheet(ss, sheet, year, monthIndex, monthData) {
   });
 }
 
+// ==================== ระบบอ่านใบเสร็จอัตโนมัติจาก GOOGLE DRIVE ====================
+
+/**
+ * สร้างหรือคืนค่าแท็บ "ใบเสร็จ"
+ */
+function getOrCreateReceiptSheet(ss) {
+  let sh = ss.getSheetByName(RECEIPT_SHEET_NAME);
+  if (sh) return sh;
+
+  sh = ss.insertSheet(RECEIPT_SHEET_NAME);
+  sh.getRange(1, 1, 4, 13).setValues([
+    ['รายการใบเสร็จรับเงิน / สลิปค่าใช้จ่าย (ซิงค์อัตโนมัติจาก Google Drive โฟลเดอร์ "ใบเสร็จ-ค่าใช้จ่าย")', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ['จำนวนใบเสร็จ', '=IF(COUNTA(J5:J)=0,0,COUNTA(UNIQUE(FILTER(J5:J,J5:J<>""))))', 'จำนวนรายการ', '=COUNTA(A5:A)', 'รวมค่าอาหาร (จำเป็น)', '=SUMIF(F5:F,"ค่าอาหาร",G5:G)', 'รวมอื่นๆ / ของใช้', '=SUMIF(F5:F,"<>ค่าอาหาร",G5:G)', 'ยอดรวมทั้งหมด', '=SUM(G5:G)', '', '', ''],
+    ['', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ['วันที่', 'เดือน/ปี (พ.ศ.)', 'ร้านค้า', 'รายละเอียดสินค้า', 'หมวดหมู่ย่อย', 'ลงบัญชีแถว', 'ยอดเงิน (บาท)', 'วิธีชำระเงิน', 'ชื่อไฟล์', 'File ID', 'ลิงก์ไฟล์', 'สถานะลงบัญชี', 'หมายเหตุ']
+  ]);
+  sh.getRange(1, 1, 1, 13).merge().setBackground('#D96F60').setFontColor('#FFFFFF').setFontWeight('bold').setFontSize(12);
+  sh.getRange(2, 1, 1, 13).setBackground('#FDF4F2').setFontColor('#4A2C27').setFontWeight('bold');
+  sh.getRange(4, 1, 1, 13).setBackground('#F4DDD7').setFontColor('#3A2420').setFontWeight('bold').setHorizontalAlignment('center');
+  sh.getRange(2, 6).setNumberFormat('#,##0.00');
+  sh.getRange(2, 8).setNumberFormat('#,##0.00');
+  sh.getRange(2, 10).setNumberFormat('#,##0.00');
+  sh.getRange(5, 7, 995, 1).setNumberFormat('#,##0.00');
+  sh.setFrozenRows(4);
+  return sh;
+}
+
+/**
+ * อ่านรายการใบเสร็จทั้งหมดจากแท็บ "ใบเสร็จ" เพื่อส่งให้เว็บแอป monthly-budget
+ */
+function readReceiptsData(ss) {
+  const sh = ss.getSheetByName(RECEIPT_SHEET_NAME);
+  if (!sh) return [];
+  const lastRow = sh.getLastRow();
+  if (lastRow < 5) return [];
+
+  const rows = sh.getRange(5, 1, lastRow - 4, 13).getDisplayValues();
+  const numVals = sh.getRange(5, 7, lastRow - 4, 1).getValues();
+  const list = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const dateStr = String(r[0] || '').trim();
+    const store = String(r[2] || '').trim();
+    const desc = String(r[3] || '').trim();
+    if (!dateStr && !store && !desc) continue;
+    const fileId = String(r[9] || '').trim();
+    list.push({
+      rowNum: i + 5,
+      date: dateStr,
+      monthThai: String(r[1] || '').trim(),
+      store: store,
+      description: desc,
+      subcategory: String(r[4] || '').trim(),
+      targetRow: String(r[5] || 'อื่นๆ').trim(),
+      amount: parseNumber(numVals[i][0]),
+      paymentMethod: String(r[7] || '').trim(),
+      fileName: String(r[8] || '').trim(),
+      fileId: fileId,
+      fileUrl: fileId ? ('https://drive.google.com/file/d/' + fileId + '/view') : '',
+      syncStatus: String(r[11] || '').trim(),
+      note: String(r[12] || '').trim()
+    });
+  }
+  return list;
+}
+
+function getProcessedReceiptIds(receiptSheet) {
+  const seen = {};
+  const lastRow = receiptSheet.getLastRow();
+  if (lastRow < 5) return seen;
+  const vals = receiptSheet.getRange(5, 10, lastRow - 4, 1).getValues();
+  for (let i = 0; i < vals.length; i++) {
+    const id = String(vals[i][0] || '').trim();
+    if (id) seen[id] = true;
+  }
+  return seen;
+}
+
+function normalizeIsoDate(rawDate, fallbackDate) {
+  const s = String(rawDate || '').trim();
+  const m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (m) {
+    let yr = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10);
+    const da = parseInt(m[3], 10);
+    if (yr >= 2400) yr -= 543; // แปลง พ.ศ. -> ค.ศ.
+    if (yr >= 2000 && yr <= 2100 && mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+      return yr + '-' + ('0' + mo).slice(-2) + '-' + ('0' + da).slice(-2);
+    }
+  }
+  const d = fallbackDate || new Date();
+  return Utilities.formatDate(d, TIMEZONE, 'yyyy-MM-dd');
+}
+
+function parseDateParts(isoDate) {
+  const parts = String(isoDate).split('-');
+  const yrAD = parseInt(parts[0], 10) || new Date().getFullYear();
+  const monthIdx = Math.max(0, Math.min(11, (parseInt(parts[1], 10) || 1) - 1));
+  const yrBE = yrAD + 543;
+  const shortBE = String(yrBE).slice(-2);
+  return {
+    yearAD: yrAD,
+    yearBE: String(yrBE),
+    shortBE: shortBE,
+    monthIndex: monthIdx,
+    monthThai: THAI_MONTHS_SHORT[monthIdx] + ' ' + shortBE
+  };
+}
+
+/**
+ * เรียก Gemini API อ่านรูปภาพ/PDF ใบเสร็จและแจกแจงรายการสินค้าเป็น JSON
+ */
+function extractReceiptWithGemini(file, apiKey, model) {
+  const blob = file.getBlob();
+  const bytes = blob.getBytes();
+  if (bytes.length > RECEIPT_MAX_BYTES) {
+    throw new Error('ไฟล์มีขนาดใหญ่เกิน 15 MB');
+  }
+  const mimeType = file.getMimeType() || blob.getContentType() || 'image/jpeg';
+  const base64Data = Utilities.base64Encode(bytes);
+
+  const promptText =
+    'คุณคือผู้ช่วยบัญชีส่วนบุคคลภาษาไทย อ่านรูปภาพหรือ PDF ใบเสร็จรับเงิน/สลิปโอนเงินนี้ แล้วแจกแจงข้อมูลทั้งหมดเป็น JSON เท่านั้น\n' +
+    'กติกาสำคัญ:\n' +
+    '1. แปลงวันที่เป็นรูปแบบ ค.ศ. YYYY-MM-DD (หากในใบเสร็จเป็น พ.ศ. เช่น 2569 ให้ลบ 543 เป็น 2026 หากไม่เห็นวันที่ให้ใส่ "")\n' +
+    '2. แจกแจงสินค้าแต่ละรายการใน items[] โดยหักส่วนลด/โปรโมชั่นของแต่ละรายการออกแล้ว เพื่อให้ amount เป็นยอดจ่ายสุทธิจริงของแต่ละรายการ และผลรวม items[].amount เท่ากับ grandTotal พอดี\n' +
+    '3. หากเป็นสลิปโอนเงินธนาคารที่ไม่มีรายการสินค้าย่อย ให้ใส่ 1 รายการใน items[] โดยใช้ชื่อผู้รับ/บันทึกช่วยจำ\n' +
+    '4. กำหนด targetRow ให้แต่ละรายการเลือกได้เฉพาะ 1 ใน 3 ค่านี้:\n' +
+    '   - "ค่าอาหาร" สำหรับอาหาร เครื่องดื่ม ข้าวสาร กับข้าว ขนม น้ำดื่ม เครื่องปรุง อาหารสด/สำเร็จรูป กาแฟ\n' +
+    '   - "ค่าน้ำมัน" สำหรับเติมน้ำมันเชื้อเพลิง (ปตท. บางจาก เชลล์ พีที ซัสโก้ คาลเท็กซ์)\n' +
+    '   - "อื่นๆ" สำหรับของใช้ในบ้าน น้ำยาล้างจาน ซักผ้า ทิชชู่ อุปกรณ์ช่าง ของแต่งรถ เสื้อผ้า สินค้าทั่วไป\n' +
+    '5. ส่งกลับเป็น JSON โครงสร้างนี้เท่านั้น:\n' +
+    '{\n' +
+    '  "isReceipt": true,\n' +
+    '  "date": "YYYY-MM-DD",\n' +
+    '  "store": "ชื่อร้านค้าและสาขา",\n' +
+    '  "paymentMethod": "QR PromptPay / QR ธนาคาร / เงินสด / บัตรเครดิต",\n' +
+    '  "grandTotal": 0,\n' +
+    '  "items": [\n' +
+    '    {\n' +
+    '      "description": "ชื่อสินค้า (×จำนวน)",\n' +
+    '      "subcategory": "หมวดหมู่ย่อยสั้นๆ เช่น อาหารสำเร็จรูป, เครื่องดื่ม, ของใช้ในบ้าน, อุปกรณ์ช่าง",\n' +
+    '      "targetRow": "ค่าอาหาร",\n' +
+    '      "amount": 0,\n' +
+    '      "note": "ส่วนลดหรือข้อมูลเพิ่มเติม (ถ้ามี)"\n' +
+    '    }\n' +
+    '  ]\n' +
+    '}';
+
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey);
+
+  const reqPayload = {
+    contents: [
+      {
+        parts: [
+          { text: promptText },
+          { inlineData: { mimeType: mimeType, data: base64Data } }
+        ]
+      }
+    ],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: 'application/json'
+    }
+  };
+
+  const resp = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(reqPayload),
+    muteHttpExceptions: true
+  });
+
+  const code = resp.getResponseCode();
+  const bodyText = resp.getContentText();
+  if (code < 200 || code >= 300) {
+    throw new Error('Gemini API HTTP ' + code + ': ' + bodyText.slice(0, 220));
+  }
+
+  const parsedResp = JSON.parse(bodyText);
+  const textOut = parsedResp &&
+    parsedResp.candidates &&
+    parsedResp.candidates[0] &&
+    parsedResp.candidates[0].content &&
+    parsedResp.candidates[0].content.parts &&
+    parsedResp.candidates[0].content.parts[0] &&
+    parsedResp.candidates[0].content.parts[0].text;
+
+  if (!textOut) {
+    throw new Error('Gemini ไม่ได้ส่งข้อความผลลัพธ์กลับมา');
+  }
+
+  const cleanJson = String(textOut).replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  return JSON.parse(cleanJson);
+}
+
+function normalizeTargetRow(raw) {
+  const s = String(raw || '').trim();
+  if (/อาหาร/.test(s)) return 'ค่าอาหาร';
+  if (/น้ำมัน/.test(s)) return 'ค่าน้ำมัน';
+  return 'อื่นๆ';
+}
+
+function reconcileReceiptItems(parsed) {
+  const grandTotal = parseNumber(parsed.grandTotal);
+  const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+  const items = [];
+
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i] || {};
+    const amt = parseNumber(it.amount);
+    if (amt <= 0) continue;
+    items.push({
+      description: String(it.description || 'รายการสินค้า').trim(),
+      subcategory: String(it.subcategory || 'ทั่วไป').trim(),
+      targetRow: normalizeTargetRow(it.targetRow),
+      amount: amt,
+      note: String(it.note || '').trim()
+    });
+  }
+
+  if (items.length === 0 && grandTotal > 0) {
+    items.push({
+      description: String(parsed.store || 'ค่าใช้จ่ายจากใบเสร็จ').trim(),
+      subcategory: 'ทั่วไป',
+      targetRow: 'อื่นๆ',
+      amount: grandTotal,
+      note: 'สรุปรวมทั้งใบเสร็จ'
+    });
+  }
+
+  // ปรับยอดส่วนต่างจากส่วนลดท้ายบิลหรือปัดเศษให้ตรงกับ grandTotal
+  if (grandTotal > 0 && items.length > 0) {
+    let sum = 0;
+    for (let i = 0; i < items.length; i++) sum += items[i].amount;
+    const diff = Math.round((grandTotal - sum) * 100) / 100;
+    if (Math.abs(diff) >= 0.01 && Math.abs(diff) <= grandTotal * 0.5) {
+      if (diff < 0) {
+        items.push({
+          description: 'ส่วนลดท้ายใบเสร็จ/คูปอง',
+          subcategory: 'ส่วนลด',
+          targetRow: items[items.length - 1].targetRow,
+          amount: diff,
+          note: 'ปรับยอดให้ตรงกับยอดสุทธิใบเสร็จ'
+        });
+      } else {
+        items.push({
+          description: 'ภาษี/ค่าบริการ/ส่วนต่างใบเสร็จ',
+          subcategory: 'อื่นๆ',
+          targetRow: 'อื่นๆ',
+          amount: diff,
+          note: 'ปรับยอดให้ตรงกับยอดสุทธิใบเสร็จ'
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
+/**
+ * บวกยอดจากใบเสร็จเข้าช่องรายการในแท็บปี (เช่น 69, 70, 71) แบบรักษาสูตรบวกเดิม
+ */
+function postReceiptTotalToYearSheet(ss, yearBE, monthIndex, targetRow, addAmount, shortNote) {
+  const amt = parseNumber(addAmount);
+  if (amt === 0) return { ok: true, status: 'ยอดเป็น 0' };
+
+  const yearSheets = resolveYearSheets(ss);
+  const found = yearSheets.filter(function (x) { return x.year === String(yearBE); })[0];
+  if (!found) {
+    return { ok: false, status: 'ยังไม่มีแท็บปี ' + String(yearBE).slice(-2) };
+  }
+
+  const sheet = found.sheet;
+  const slots = detectMonthSlots(sheet);
+  const slot = slots[monthIndex];
+  if (!slot) {
+    return { ok: false, status: 'ไม่พบเดือนที่ ' + (monthIndex + 1) };
+  }
+
+  const names = sheet.getRange(slot.expStartRow, slot.colStart + 1, slot.expCount, 1).getDisplayValues();
+  let matchIdx = -1;
+
+  if (targetRow === 'ค่าอาหาร') {
+    for (let j = 0; j < names.length; j++) {
+      if (/อาหาร/.test(String(names[j][0] || ''))) { matchIdx = j; break; }
+    }
+  } else if (targetRow === 'ค่าน้ำมัน') {
+    const vals = sheet.getRange(slot.expStartRow, slot.colStart + 2, slot.expCount, 1).getValues();
+    let lastFuelIdx = -1;
+    for (let j = 0; j < names.length; j++) {
+      if (/น้ำมัน/.test(String(names[j][0] || ''))) {
+        lastFuelIdx = j;
+        if (parseNumber(vals[j][0]) === 0) { matchIdx = j; break; }
+      }
+    }
+    if (matchIdx === -1) matchIdx = lastFuelIdx;
+  }
+
+  // Fallback ไปแถว "อื่นๆ" หากยังไม่พบแถวเป้าหมาย
+  if (matchIdx === -1) {
+    for (let j = 0; j < names.length; j++) {
+      if (/อื่นๆ/.test(String(names[j][0] || ''))) { matchIdx = j; break; }
+    }
+  }
+  if (matchIdx === -1) {
+    return { ok: false, status: 'ไม่พบแถว "' + targetRow + '" ในแท็บ ' + found.sheetName };
+  }
+
+  const r = slot.expStartRow + matchIdx;
+  const chkCell = sheet.getRange(r, slot.colStart);
+  const valCell = sheet.getRange(r, slot.colStart + 2);
+  const curFormula = String(valCell.getFormula() || '').trim();
+  const curVal = parseNumber(valCell.getValue());
+  const amtStr = formatAmountForFormula(Math.abs(amt));
+  const op = amt >= 0 ? '+' : '-';
+
+  if (curFormula && curFormula.startsWith('=')) {
+    const cleaned = curFormula.replace(/^=\s*\+/, '=');
+    valCell.setFormula(cleaned + op + amtStr);
+  } else if (curVal !== 0) {
+    valCell.setFormula('=' + formatAmountForFormula(curVal) + op + amtStr);
+  } else {
+    valCell.setValue(amt);
+  }
+
+  chkCell.setValue(true);
+
+  // บันทึก note ต่อท้ายใน AppSyncMeta เพื่อให้เห็นรายละเอียดในเว็บแอปด้วย
+  if (shortNote) {
+    const metaKey = yearBE + '_' + monthIndex;
+    const metaMap = readMetaMap(ss);
+    const meta = metaMap[metaKey] || { incMeta: {}, expMeta: {}, extraIncomes: [], extraExpenses: [], notes: '' };
+    if (!meta.expMeta) meta.expMeta = {};
+    const em = meta.expMeta[matchIdx] || { planned: curVal + amt, note: '' };
+    em.note = em.note ? (em.note + ' | ' + shortNote) : shortNote;
+    if (targetRow === 'ค่าอาหาร') em.isEssential = true;
+    meta.expMeta[matchIdx] = em;
+    writeMetaEntry(ss, metaKey, meta);
+  }
+
+  return { ok: true, status: 'ลงแท็บ ' + found.sheetName + ' แล้ว' };
+}
+
+/**
+ * ฟังก์ชันหลักสำหรับสแกนไฟล์ใบเสร็จใหม่ทั้งหมดใน Google Drive (เรียกใช้โดย Trigger อัตโนมัติ, เมนู, หรือเว็บแอป)
+ */
+function scanDriveReceipts(opts) {
+  const lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(25000)) {
+      return { ok: false, error: 'ระบบกำลังสแกนใบเสร็จอยู่ในขณะนี้ กรุณารอสักครู่แล้วลองใหม่' };
+    }
+
+    const cfg = getReceiptConfig();
+    if (!cfg.apiKey) {
+      return {
+        ok: false,
+        error: 'ยังไม่ได้ตั้งค่า GEMINI_API_KEY กรุณาเปิด Google Sheet → เมนู "🧾 ใบเสร็จอัตโนมัติ" → "🔑 ตั้งค่า Gemini API Key"'
+      };
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const receiptSheet = getOrCreateReceiptSheet(ss);
+    const seenIds = getProcessedReceiptIds(receiptSheet);
+
+    let folder;
+    try {
+      folder = DriveApp.getFolderById(cfg.folderId);
+    } catch (e) {
+      return { ok: false, error: 'ไม่พบโฟลเดอร์ Google Drive (ID: ' + cfg.folderId + ') หรือไม่มีสิทธิ์เข้าถึง' };
+    }
+
+    const filesIter = folder.getFiles();
+    const candidates = [];
+    let skippedFiles = 0;
+
+    while (filesIter.hasNext()) {
+      const f = filesIter.next();
+      const fid = f.getId();
+      if (seenIds[fid]) {
+        skippedFiles++;
+        continue;
+      }
+      const mime = String(f.getMimeType() || '').toLowerCase();
+      if (SUPPORTED_RECEIPT_MIMES.indexOf(mime) === -1) {
+        continue;
+      }
+      candidates.push(f);
+    }
+
+    // เรียงจากไฟล์เก่าไปใหม่เพื่อลงบัญชีตามลำดับเวลา
+    candidates.sort(function (a, b) {
+      return a.getDateCreated().getTime() - b.getDateCreated().getTime();
+    });
+
+    const batch = candidates.slice(0, RECEIPT_MAX_FILES_PER_RUN);
+    let processedFiles = 0;
+    let addedItems = 0;
+    let totalAdded = 0;
+    const errors = [];
+
+    for (let i = 0; i < batch.length; i++) {
+      const file = batch[i];
+      const fileId = file.getId();
+      const fileName = file.getName();
+      try {
+        const parsed = extractReceiptWithGemini(file, cfg.apiKey, cfg.model);
+        if (parsed && parsed.isReceipt === false) {
+          errors.push(fileName + ': ไม่ใช่ใบเสร็จหรือสลิป');
+          continue;
+        }
+
+        const isoDate = normalizeIsoDate(parsed.date, file.getDateCreated());
+        const dParts = parseDateParts(isoDate);
+        const store = String(parsed.store || fileName).trim();
+        const paymentMethod = String(parsed.paymentMethod || 'ไม่ระบุ').trim();
+        const items = reconcileReceiptItems(parsed);
+
+        if (items.length === 0) {
+          errors.push(fileName + ': ไม่พบยอดเงินในใบเสร็จ');
+          continue;
+        }
+
+        // รวมยอดแยกตามแถวเป้าหมาย (ค่าอาหาร / อื่นๆ / ค่าน้ำมัน) เพื่อบวกเข้าแท็บปี
+        const groupedTotals = {};
+        for (let k = 0; k < items.length; k++) {
+          const t = items[k].targetRow;
+          groupedTotals[t] = (groupedTotals[t] || 0) + items[k].amount;
+        }
+
+        const statusMap = {};
+        const groupKeys = Object.keys(groupedTotals);
+        for (let g = 0; g < groupKeys.length; g++) {
+          const target = groupKeys[g];
+          const grpAmt = Math.round(groupedTotals[target] * 100) / 100;
+          const noteStr = 'ใบเสร็จ ' + isoDate.slice(8, 10) + '/' + isoDate.slice(5, 7) + ' ' + store + ' (' + formatAmountForFormula(grpAmt) + ' บ.)';
+          const postRes = postReceiptTotalToYearSheet(ss, dParts.yearBE, dParts.monthIndex, target, grpAmt, noteStr);
+          statusMap[target] = postRes.status;
+        }
+
+        const fileLinkFormula = '=HYPERLINK("https://drive.google.com/file/d/' + fileId + '/view","เปิดใบเสร็จ")';
+        const rowsToAppend = [];
+        for (let k = 0; k < items.length; k++) {
+          const it = items[k];
+          rowsToAppend.push([
+            isoDate,
+            dParts.monthThai,
+            store,
+            it.description,
+            it.subcategory,
+            it.targetRow,
+            it.amount,
+            paymentMethod,
+            fileName,
+            fileId,
+            fileLinkFormula,
+            statusMap[it.targetRow] || 'บันทึกแล้ว',
+            it.note
+          ]);
+          totalAdded += it.amount;
+        }
+
+        const startRow = Math.max(5, receiptSheet.getLastRow() + 1);
+        receiptSheet.getRange(startRow, 1, rowsToAppend.length, 13).setValues(rowsToAppend);
+        receiptSheet.getRange(startRow, 7, rowsToAppend.length, 1).setNumberFormat('#,##0.00');
+
+        processedFiles++;
+        addedItems += rowsToAppend.length;
+      } catch (fileErr) {
+        errors.push(fileName + ': ' + fileErr.message);
+      }
+    }
+
+    const nowStr = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+    totalAdded = Math.round(totalAdded * 100) / 100;
+    const summaryText = processedFiles > 0
+      ? ('อ่านใหม่ ' + processedFiles + ' ไฟล์ (' + addedItems + ' รายการ, ' + totalAdded.toFixed(2) + ' บ.)')
+      : ('ไม่พบไฟล์ใหม่ (ข้ามแล้ว ' + skippedFiles + ' ไฟล์)');
+
+    writeMetaEntry(ss, RECEIPT_STATUS_KEY, {
+      lastScanTime: nowStr,
+      lastScanSummary: summaryText,
+      remainingFiles: Math.max(0, candidates.length - batch.length),
+      errors: errors
+    });
+
+    return {
+      ok: true,
+      processedFiles: processedFiles,
+      skippedFiles: skippedFiles,
+      remainingFiles: Math.max(0, candidates.length - batch.length),
+      addedItems: addedItems,
+      totalAdded: totalAdded,
+      errors: errors,
+      lastScanTime: nowStr,
+      lastScanSummary: summaryText
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function buildReceiptStatusPayload(metaMap) {
+  const cfg = getReceiptConfig();
+  const st = metaMap[RECEIPT_STATUS_KEY] || {};
+  return {
+    folderId: cfg.folderId,
+    folderUrl: 'https://drive.google.com/drive/folders/' + cfg.folderId,
+    hasApiKey: Boolean(cfg.apiKey),
+    model: cfg.model,
+    triggerEnabled: hasReceiptTrigger(),
+    lastScanTime: st.lastScanTime || '',
+    lastScanSummary: st.lastScanSummary || ''
+  };
+}
+
+// ==================== WEB APP API (doGet / doPost) ====================
+
 function doGet(e) {
   try {
     const params = (e && e.parameter) ? e.parameter : {};
@@ -411,7 +1114,9 @@ function doGet(e) {
       sheetMap: sheetMap,
       serverTime: Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss'),
       years: years,
-      essentialRules: metaMap[ESSENTIAL_CONFIG_KEY] || null
+      essentialRules: metaMap[ESSENTIAL_CONFIG_KEY] || null,
+      receipts: readReceiptsData(ss),
+      receiptStatus: buildReceiptStatusPayload(metaMap)
     });
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
@@ -429,6 +1134,28 @@ function doPost(e) {
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const action = body.action;
+
+    if (action === 'scan_receipts') {
+      // ปล่อย lock ก่อนเพื่อให้ scanDriveReceipts จัดการ lock เอง
+      lock.releaseLock();
+      const scanRes = scanDriveReceipts({ source: 'webapp' });
+      const metaMap = readMetaMap(ss);
+      const yearSheets = resolveYearSheets(ss);
+      const years = {};
+      for (let i = 0; i < yearSheets.length; i++) {
+        years[yearSheets[i].year] = readYearData(yearSheets[i].sheet, yearSheets[i].year, metaMap);
+      }
+      return jsonResponse({
+        ok: scanRes.ok,
+        action: 'scan_receipts',
+        error: scanRes.error || '',
+        scanResult: scanRes,
+        years: years,
+        receipts: readReceiptsData(ss),
+        receiptStatus: buildReceiptStatusPayload(metaMap),
+        serverTime: Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss')
+      });
+    }
 
     if (action === 'save_essential_config') {
       const rules = (body.essentialRules && typeof body.essentialRules === 'object') ? body.essentialRules : {};
@@ -498,6 +1225,6 @@ function doPost(e) {
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
   } finally {
-    lock.releaseLock();
+    try { lock.releaseLock(); } catch (e) {}
   }
 }

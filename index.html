@@ -186,6 +186,7 @@
               { id: uid(), name: 'T1', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'กยศ', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'เงินกู้+shopee', checked: false, amount: 0, planned: 0, expr: '', note: '' },
+              { id: uid(), name: 'ค่าอาหาร', checked: false, amount: 0, planned: 0, expr: '', note: '', isEssential: true },
               { id: uid(), name: 'อื่นๆ', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'สหกรณ์ออม', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'ออมสิน', checked: false, amount: 0, planned: 0, expr: '', note: '' }
@@ -302,6 +303,8 @@
       return String(new Date().getFullYear() + 543);
     }
 
+    const DEFAULT_RECEIPT_FOLDER_URL = 'https://drive.google.com/drive/folders/1YhxlMWEi4cG42be900g-PNoxNxSoAD9z';
+
     // Application state
     let state = {
       years: {},
@@ -312,6 +315,15 @@
       essentialRules: {}, // { [normalizedCategory]: true | false }
       essentialTableMode: 'monthly', // 'monthly' | 'matrix'
       essentialAddOpen: false,
+      // Receipts & Auto Drive Scanner state
+      receipts: [],
+      receiptStatus: null,
+      receiptFilterMonth: 'all',
+      receiptFilterTarget: 'all',
+      receiptSearch: '',
+      receiptViewMode: 'grouped', // 'grouped' | 'table'
+      receiptScanning: false,
+      receiptSetupGuideOpen: false,
       editingAmountId: null,
       editingAmountDraft: '',
       editingAmountError: '',
@@ -380,6 +392,15 @@
             if (parsed.essentialTableMode && ['monthly', 'matrix'].includes(parsed.essentialTableMode)) {
               state.essentialTableMode = parsed.essentialTableMode;
             }
+            if (Array.isArray(parsed.receipts)) {
+              state.receipts = parsed.receipts;
+            }
+            if (parsed.receiptStatus && typeof parsed.receiptStatus === 'object') {
+              state.receiptStatus = parsed.receiptStatus;
+            }
+            if (parsed.receiptViewMode && ['grouped', 'table'].includes(parsed.receiptViewMode)) {
+              state.receiptViewMode = parsed.receiptViewMode;
+            }
             if (parsed.fontMode && ['pair', 'sarabun', 'prompt'].includes(parsed.fontMode)) {
               state.fontMode = parsed.fontMode;
             }
@@ -411,6 +432,9 @@
           hintDismissed: state.hintDismissed,
           essentialRules: state.essentialRules,
           essentialTableMode: state.essentialTableMode,
+          receipts: state.receipts,
+          receiptStatus: state.receiptStatus,
+          receiptViewMode: state.receiptViewMode,
           fontMode: state.fontMode,
           themeMode: state.themeMode,
           lastSyncTime: state.lastSyncTime,
@@ -557,6 +581,12 @@
         if (data.essentialRules && typeof data.essentialRules === 'object') {
           state.essentialRules = Object.assign({}, state.essentialRules, data.essentialRules);
         }
+        if (Array.isArray(data.receipts)) {
+          state.receipts = data.receipts;
+        }
+        if (data.receiptStatus && typeof data.receiptStatus === 'object') {
+          state.receiptStatus = data.receiptStatus;
+        }
         state.lastSyncTime = data.serverTime || new Date().toLocaleTimeString('th-TH');
         state.spreadsheetName = data.spreadsheetName || '';
         state.syncStatus = 'synced';
@@ -576,6 +606,45 @@
           showToast('ดึงข้อมูลไม่สำเร็จ: ' + state.syncError);
         }
         return false;
+      }
+    }
+
+    async function scanDriveReceiptsFromApp() {
+      if (!isSheetConnected()) {
+        state.modal = { type: 'syncSettings' };
+        render();
+        showToast('กรุณาเชื่อม Google Sheet ก่อนสแกนใบเสร็จ');
+        return;
+      }
+      if (state.receiptScanning) return;
+      state.receiptScanning = true;
+      render();
+      try {
+        const res = await gsheetPost({ action: 'scan_receipts' });
+        if (res.years && Object.keys(res.years).length > 0) {
+          state.years = res.years;
+          ensureAomsinItems(state.years);
+        }
+        if (Array.isArray(res.receipts)) {
+          state.receipts = res.receipts;
+        }
+        if (res.receiptStatus && typeof res.receiptStatus === 'object') {
+          state.receiptStatus = res.receiptStatus;
+        }
+        state.lastSyncTime = res.serverTime || state.lastSyncTime;
+        state.syncStatus = 'synced';
+        saveState();
+        const sr = res.scanResult || {};
+        if (sr.processedFiles > 0) {
+          showToast('สแกนใบเสร็จใหม่ ' + sr.processedFiles + ' ไฟล์ (+' + fmt(sr.totalAdded || 0) + ' บ.) ลงชีตแล้ว!');
+        } else {
+          showToast('ตรวจสอบ Drive แล้ว ไม่พบใบเสร็จใหม่');
+        }
+      } catch (err) {
+        showToast('สแกนไม่สำเร็จ: ' + (err.message || 'กรุณาอัปเดต Code.gs และตั้งค่า API Key'));
+      } finally {
+        state.receiptScanning = false;
+        render();
       }
     }
 
@@ -1092,6 +1161,33 @@
       showToast('ส่งออก CSV บัญชีค่าใช้จ่ายจำเป็นทั้งปีแล้ว');
     }
 
+    function exportReceiptsCSV() {
+      const list = Array.isArray(state.receipts) ? state.receipts : [];
+      if (list.length === 0) {
+        showToast('ยังไม่มีรายการใบเสร็จให้ส่งออก');
+        return;
+      }
+      const rows = [
+        ['วันที่', 'เดือน/ปี', 'ร้านค้า', 'รายละเอียดสินค้า', 'หมวดหมู่ย่อย', 'ลงบัญชีแถว', 'ยอดเงิน (บาท)', 'วิธีชำระเงิน', 'ชื่อไฟล์', 'สถานะลงบัญชี', 'หมายเหตุ']
+      ];
+      for (const r of list) {
+        rows.push([
+          r.date || '', r.monthThai || '', r.store || '', r.description || '',
+          r.subcategory || '', r.targetRow || '', (Number(r.amount) || 0).toFixed(2),
+          r.paymentMethod || '', r.fileName || '', r.syncStatus || '', r.note || ''
+        ]);
+      }
+      const csv = '\uFEFF' + rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'receipts-ledger-' + state.selectedYear + '.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('ส่งออก CSV รายการใบเสร็จแล้ว');
+    }
+
     function triggerImportJSON() {
       const input = document.createElement('input');
       input.type = 'file';
@@ -1538,7 +1634,7 @@
           <!-- Right: Expenses -->
           <section class="lg:col-span-7 oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
             <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
                 <span class="w-2.5 h-2.5 rounded-full bg-[var(--primary)]"></span>
                 <h2 class="text-sm font-semibold">สรุปการใช้จ่าย</h2>
                 <button
@@ -1548,6 +1644,12 @@
                   class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-essential)] text-[var(--essential)] font-medium hover:opacity-85 cursor-pointer"
                   title="เปิดดูสรุปบัญชีค่าใช้จ่ายจำเป็นทั้งปี"
                 >ดูสรุปจำเป็น →</button>
+                <button
+                  type="button"
+                  data-action="open-month-receipts"
+                  class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--foreground)] font-medium hover:bg-[var(--accent)] cursor-pointer"
+                  title="ดูรายละเอียดใบเสร็จรับเงินที่ซิงค์จาก Google Drive"
+                >ใบเสร็จ${(state.receipts || []).length > 0 ? ' (' + new Set((state.receipts || []).map(r => r.fileId || r.fileName)).size + ')' : ''} →</button>
               </div>
 
               <div class="flex items-center gap-2 flex-wrap">
@@ -2039,6 +2141,321 @@
             </div>
           `}
         </section>
+      `;
+    }
+
+    function renderReceiptsView() {
+      const allReceipts = Array.isArray(state.receipts) ? state.receipts : [];
+      const st = state.receiptStatus || {};
+      const folderUrl = st.folderUrl || DEFAULT_RECEIPT_FOLDER_URL;
+
+      // Collect unique Thai months for filter chips
+      const monthSet = new Set();
+      for (const r of allReceipts) {
+        if (r.monthThai) monthSet.add(r.monthThai);
+      }
+      const monthOptions = Array.from(monthSet).reverse();
+
+      const q = String(state.receiptSearch || '').trim().toLowerCase();
+      const filtered = allReceipts.filter(r => {
+        if (state.receiptFilterMonth !== 'all' && r.monthThai !== state.receiptFilterMonth) return false;
+        if (state.receiptFilterTarget !== 'all' && r.targetRow !== state.receiptFilterTarget) return false;
+        if (q) {
+          const hay = [r.store, r.description, r.subcategory, r.note, r.date, r.fileName].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      let totalAmt = 0, foodAmt = 0, otherAmt = 0;
+      const fileKeys = new Set();
+      for (const r of filtered) {
+        const amt = Number(r.amount) || 0;
+        totalAmt += amt;
+        if (r.targetRow === 'ค่าอาหาร') foodAmt += amt;
+        else otherAmt += amt;
+        fileKeys.add(r.fileId || (r.date + '_' + r.store + '_' + r.fileName));
+      }
+      const foodPct = totalAmt > 0 ? Math.round((foodAmt / totalAmt) * 1000) / 10 : 0;
+      const otherPct = totalAmt > 0 ? Math.round((otherAmt / totalAmt) * 1000) / 10 : 0;
+
+      // Group filtered items by receipt file (newest date first)
+      const groupsMap = new Map();
+      for (const r of filtered) {
+        const key = r.fileId || (r.date + '_' + r.store + '_' + r.fileName);
+        if (!groupsMap.has(key)) {
+          groupsMap.set(key, {
+            key,
+            date: r.date || '',
+            monthThai: r.monthThai || '',
+            store: r.store || 'ไม่ระบุร้านค้า',
+            paymentMethod: r.paymentMethod || '',
+            fileName: r.fileName || '',
+            fileUrl: r.fileUrl || '',
+            syncStatus: r.syncStatus || '',
+            items: [],
+            total: 0,
+            foodTotal: 0,
+            otherTotal: 0
+          });
+        }
+        const g = groupsMap.get(key);
+        const amt = Number(r.amount) || 0;
+        g.items.push(r);
+        g.total += amt;
+        if (r.targetRow === 'ค่าอาหาร') g.foodTotal += amt;
+        else g.otherTotal += amt;
+      }
+      const groups = Array.from(groupsMap.values()).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+
+      const autoBadge = st.hasApiKey
+        ? (st.triggerEnabled
+            ? '<span class="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-success)] text-[var(--success)] font-medium"><span class="w-1.5 h-1.5 rounded-full bg-[var(--success)]"></span>สแกนอัตโนมัติเปิดอยู่</span>'
+            : '<span class="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-warning)] text-[var(--warning)] font-medium">API Key พร้อม (รอเปิด Trigger)</span>')
+        : '<span class="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[var(--secondary)] text-[var(--muted-foreground)] font-medium">ยังไม่ได้ตั้งค่า Auto-Scan</span>';
+
+      return `
+        <!-- Header & Scanner Action Bar -->
+        <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-base font-bold font-heading">ใบเสร็จรับเงิน & สลิปค่าใช้จ่าย</h2>
+                ${autoBadge}
+              </div>
+              <p class="text-xs text-[var(--muted-foreground)]">
+                ซิงค์จากแท็บ <code>ใบเสร็จ</code> และโฟลเดอร์ Google Drive <strong>"ใบเสร็จ-ค่าใช้จ่าย"</strong> · แยก <strong>ค่าอาหาร</strong> (จำเป็น) และ <strong>อื่นๆ</strong> อัตโนมัติ
+                ${st.lastScanTime ? ' · สแกนล่าสุด ' + esc(st.lastScanTime) : ''}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-action="scan-drive-receipts"
+                ${state.receiptScanning ? 'disabled' : ''}
+                class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm cursor-pointer disabled:opacity-60"
+              >
+                <svg class="w-3.5 h-3.5 ${state.receiptScanning ? 'spin' : ''}" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>
+                <span>${state.receiptScanning ? 'กำลังอ่านใบเสร็จ...' : 'สแกนใบเสร็จใหม่จาก Drive'}</span>
+              </button>
+              <a
+                href="${esc(folderUrl)}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-[var(--secondary)] hover:bg-[var(--accent)] text-[var(--foreground)] transition-colors"
+              >
+                <svg class="w-3.5 h-3.5 text-[var(--primary)]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/></svg>
+                <span>อัปโหลดใบเสร็จลง Drive</span>
+              </a>
+              <button
+                type="button"
+                data-action="export-receipts-csv"
+                class="px-3 py-2 rounded-xl text-xs font-medium bg-[var(--secondary)] hover:bg-[var(--accent)] text-[var(--foreground)] cursor-pointer"
+              >ส่งออก CSV</button>
+              <button
+                type="button"
+                data-action="toggle-receipt-guide"
+                class="px-3 py-2 rounded-xl text-xs font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--secondary)] cursor-pointer"
+              >${state.receiptSetupGuideOpen ? 'ซ่อนวิธีตั้งค่า' : 'วิธีเปิดอัตโนมัติ'}</button>
+            </div>
+          </div>
+
+          ${state.receiptSetupGuideOpen ? `
+            <div class="fade-in p-3.5 rounded-xl bg-[var(--tint-soft)] border border-[var(--card-border)] text-xs text-[var(--muted-foreground)] space-y-1.5">
+              <div class="font-semibold text-[var(--foreground)]">ตั้งค่าระบบอ่านใบเสร็จอัตโนมัติใน Google Apps Script (ทำครั้งเดียว):</div>
+              <ol class="list-decimal list-inside space-y-1">
+                <li>คัดลอกไฟล์ <code>Code.gs</code> ล่าสุดไปวางใน <strong>Google Sheet → ส่วนขยาย → Apps Script</strong> แล้วกดบันทึก</li>
+                <li>รีเฟรชหน้า Google Sheet แล้วคลิกเมนูด้านบน <strong>🧾 ใบเสร็จอัตโนมัติ → 🔑 ตั้งค่า Gemini API Key</strong> (ขอคีย์ฟรีได้ที่ <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" class="text-[var(--primary)] underline">Google AI Studio</a>)</li>
+                <li>คลิกเมนู <strong>🧾 ใบเสร็จอัตโนมัติ → ⏰ เปิดระบบสแกนอัตโนมัติ (ทุก 10 นาที)</strong> และกด Deploy เวอร์ชันใหม่ของเว็บแอป</li>
+                <li>หลังจากนั้น แค่ถ่ายรูป/อัปโหลดสลิปหรือ PDF ลงโฟลเดอร์ Drive ระบบจะอ่าน แจกแจงลงแท็บ <code>ใบเสร็จ</code> และบวกเข้า <strong>ค่าอาหาร / อื่นๆ</strong> ให้อัตโนมัติ</li>
+              </ol>
+            </div>
+          ` : ''}
+        </section>
+
+        <!-- Summary KPI Cards -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div class="oros-hero border rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">ยอดรวมใบเสร็จ</div>
+            <div class="mt-1.5 text-xl font-bold font-heading tabular-nums text-[var(--foreground)]">฿${fmt(totalAmt)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)]">${fileKeys.size} ใบเสร็จ · ${filtered.length} รายการ</div>
+          </div>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">ค่าอาหาร (จำเป็น)</div>
+            <div class="mt-1.5 text-xl font-bold font-heading tabular-nums text-[var(--essential)]">฿${fmt(foodAmt)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)]">${foodPct}% ของยอดใบเสร็จ</div>
+          </div>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">อื่นๆ / ของใช้</div>
+            <div class="mt-1.5 text-xl font-bold font-heading tabular-nums text-[var(--primary)]">฿${fmt(otherAmt)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)]">${otherPct}% ของยอดใบเสร็จ</div>
+          </div>
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
+            <div class="text-xs text-[var(--muted-foreground)]">เฉลี่ยต่อใบเสร็จ</div>
+            <div class="mt-1.5 text-xl font-bold font-heading tabular-nums text-[var(--foreground)]">฿${fmt(fileKeys.size > 0 ? totalAmt / fileKeys.size : 0)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)] truncate">${st.lastScanSummary ? esc(st.lastScanSummary) : 'พร้อมซิงค์ 2 ทาง'}</div>
+          </div>
+        </div>
+
+        <!-- Filters & View Mode -->
+        <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-xl bg-[var(--secondary)] p-0.5 text-xs">
+              ${[
+                ['all', 'ทุกหมวด'],
+                ['ค่าอาหาร', 'ค่าอาหาร'],
+                ['อื่นๆ', 'อื่นๆ/ของใช้'],
+                ['ค่าน้ำมัน', 'ค่าน้ำมัน']
+              ].map(([k, lbl]) => `
+                <button
+                  type="button"
+                  data-action="filter-receipt-target"
+                  data-target="${k}"
+                  class="px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${state.receiptFilterTarget === k ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold shadow-sm' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}"
+                >${lbl}</button>
+              `).join('')}
+            </div>
+
+            ${monthOptions.length > 0 ? `
+              <select
+                id="receipt-month-select"
+                class="px-2.5 py-1.5 rounded-xl text-xs bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] focus:outline-none focus:border-[var(--primary)]"
+              >
+                <option value="all" ${state.receiptFilterMonth === 'all' ? 'selected' : ''}>ทุกเดือน (${allReceipts.length} รายการ)</option>
+                ${monthOptions.map(mo => `<option value="${esc(mo)}" ${state.receiptFilterMonth === mo ? 'selected' : ''}>เดือน ${esc(mo)}</option>`).join('')}
+              </select>
+            ` : ''}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end">
+            <input
+              id="receipt-search-input"
+              type="search"
+              value="${esc(state.receiptSearch)}"
+              placeholder="ค้นหาร้านค้าหรือสินค้า..."
+              class="w-full sm:w-48 px-3 py-1.5 text-xs rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]"
+            />
+            <div class="inline-flex rounded-xl bg-[var(--secondary)] p-0.5 text-xs shrink-0">
+              <button
+                type="button"
+                data-action="set-receipt-view-mode"
+                data-mode="grouped"
+                class="px-2.5 py-1 rounded-lg cursor-pointer ${state.receiptViewMode === 'grouped' ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold shadow-sm' : 'text-[var(--muted-foreground)]'}"
+              >แยกตามใบเสร็จ</button>
+              <button
+                type="button"
+                data-action="set-receipt-view-mode"
+                data-mode="table"
+                class="px-2.5 py-1 rounded-lg cursor-pointer ${state.receiptViewMode === 'table' ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold shadow-sm' : 'text-[var(--muted-foreground)]'}"
+              >ตารางทั้งหมด</button>
+            </div>
+          </div>
+        </section>
+
+        ${filtered.length === 0 ? `
+          <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-8 text-center space-y-2">
+            <div class="text-sm font-semibold text-[var(--foreground)]">${allReceipts.length === 0 ? 'ยังไม่มีข้อมูลใบเสร็จที่ซิงค์เข้ามา' : 'ไม่พบรายการใบเสร็จที่ตรงกับตัวกรอง'}</div>
+            <p class="text-xs text-[var(--muted-foreground)]">${allReceipts.length === 0 ? 'กดปุ่มซิงค์ (↻) ด้านบนเพื่อดึงข้อมูลจากแท็บ "ใบเสร็จ" ใน Google Sheet หรืออัปโหลดใบเสร็จใหม่ลง Drive แล้วกดสแกน' : 'ลองเปลี่ยนตัวกรองเดือน หมวดหมู่ หรือคำค้นหา'}</p>
+          </section>
+        ` : (state.receiptViewMode === 'grouped' ? `
+          <div class="space-y-3">
+            ${groups.map(g => `
+              <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+                <div class="px-4 py-3 border-b border-[var(--card-border)] bg-[var(--tint-soft)] flex flex-wrap items-center justify-between gap-2">
+                  <div class="min-w-0 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <h3 class="text-sm font-semibold text-[var(--foreground)]">${esc(g.store)}</h3>
+                      <span class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] tabular-nums">${esc(g.date)} (${esc(g.monthThai)})</span>
+                      ${g.paymentMethod ? `<span class="text-[11px] text-[var(--muted-foreground)]">· ${esc(g.paymentMethod)}</span>` : ''}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted-foreground)]">
+                      ${g.foodTotal > 0 ? `<span class="text-[var(--essential)] font-medium">ค่าอาหาร ฿${fmt(g.foodTotal)}</span>` : ''}
+                      ${g.otherTotal > 0 ? `<span>อื่นๆ/ของใช้ ฿${fmt(g.otherTotal)}</span>` : ''}
+                      ${g.syncStatus ? `<span class="text-[var(--success)]">✓ ${esc(g.syncStatus)}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2.5 shrink-0">
+                    ${g.fileUrl ? `
+                      <a
+                        href="${esc(g.fileUrl)}"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="text-xs px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] text-[var(--primary)] hover:bg-[var(--tint-primary)] font-medium"
+                      >เปิดไฟล์ ↗</a>
+                    ` : ''}
+                    <div class="text-base font-bold font-heading tabular-nums text-[var(--foreground)]">฿${fmt(g.total)}</div>
+                  </div>
+                </div>
+                <div class="divide-y divide-[var(--card-border)]">
+                  ${g.items.map(it => {
+                    const isFood = it.targetRow === 'ค่าอาหาร';
+                    return `
+                      <div class="px-4 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-[var(--tint-soft)]/50">
+                        <div class="min-w-0">
+                          <div class="font-medium text-[var(--foreground)]">${esc(it.description)}</div>
+                          <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted-foreground)]">
+                            <span class="px-1.5 py-0.5 rounded ${isFood ? 'bg-[var(--tint-essential)] text-[var(--essential)] font-medium' : 'bg-[var(--secondary)] text-[var(--muted-foreground)]'}">${esc(it.targetRow)}</span>
+                            ${it.subcategory ? `<span>${esc(it.subcategory)}</span>` : ''}
+                            ${it.note ? `<span class="opacity-80">· ${esc(it.note)}</span>` : ''}
+                          </div>
+                        </div>
+                        <div class="font-amount font-semibold text-sm shrink-0 ${isFood ? 'text-[var(--essential)]' : 'text-[var(--foreground)]'}">฿${fmt(it.amount)}</div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </section>
+            `).join('')}
+          </div>
+        ` : `
+          <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--card-border)] text-[var(--muted-foreground)] bg-[var(--tint-soft)]">
+                    <th class="text-left font-medium px-3 py-2.5 whitespace-nowrap">วันที่</th>
+                    <th class="text-left font-medium px-3 py-2.5">ร้านค้า</th>
+                    <th class="text-left font-medium px-3 py-2.5">รายละเอียดสินค้า</th>
+                    <th class="text-left font-medium px-3 py-2.5 whitespace-nowrap">หมวดหมู่ย่อย</th>
+                    <th class="text-center font-medium px-3 py-2.5 whitespace-nowrap">ลงบัญชีแถว</th>
+                    <th class="text-right font-medium px-3 py-2.5 whitespace-nowrap">ยอดเงิน</th>
+                    <th class="text-center font-medium px-3 py-2.5 whitespace-nowrap">ไฟล์</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${filtered.map(it => {
+                    const isFood = it.targetRow === 'ค่าอาหาร';
+                    return `
+                      <tr class="border-b border-[var(--card-border)] last:border-b-0 hover:bg-[var(--tint-soft)]">
+                        <td class="px-3 py-2.5 whitespace-nowrap tabular-nums text-[var(--muted-foreground)]">${esc(it.date)}</td>
+                        <td class="px-3 py-2.5 font-medium">${esc(it.store)}</td>
+                        <td class="px-3 py-2.5">
+                          <div>${esc(it.description)}</div>
+                          ${it.note ? `<div class="text-[11px] text-[var(--muted-foreground)]">${esc(it.note)}</div>` : ''}
+                        </td>
+                        <td class="px-3 py-2.5 whitespace-nowrap text-[var(--muted-foreground)]">${esc(it.subcategory)}</td>
+                        <td class="px-3 py-2.5 text-center whitespace-nowrap">
+                          <span class="text-[11px] px-2 py-0.5 rounded-full ${isFood ? 'bg-[var(--tint-essential)] text-[var(--essential)] font-medium' : 'bg-[var(--secondary)] text-[var(--muted-foreground)]'}">${esc(it.targetRow)}</span>
+                        </td>
+                        <td class="px-3 py-2.5 text-right font-amount font-semibold whitespace-nowrap">฿${fmt(it.amount)}</td>
+                        <td class="px-3 py-2.5 text-center whitespace-nowrap">
+                          ${it.fileUrl ? `<a href="${esc(it.fileUrl)}" target="_blank" rel="noopener noreferrer" class="text-[var(--primary)] hover:underline">เปิด ↗</a>` : '-'}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+                <tfoot>
+                  <tr class="border-t border-[var(--border)] bg-[var(--tint-soft)] font-semibold">
+                    <td colspan="5" class="px-3 py-2.5">รวมทั้งหมด (${filtered.length} รายการ)</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--primary)]">฿${fmt(totalAmt)}</td>
+                    <td></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </section>
+        `)}
       `;
     }
 
@@ -2556,9 +2973,11 @@
                 <button type="button" data-action="open-sync-modal" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--tint-primary)] text-[var(--primary)] font-medium cursor-pointer">
                   ${isSheetConnected() ? 'ตั้งค่าซิงค์ Google Sheets (เชื่อมต่อแล้ว)' : 'เชื่อมซิงค์ Google Sheets (2 ทาง)'}
                 </button>
+                <button type="button" data-action="set-view" data-view="receipts" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] font-medium cursor-pointer">ดูรายการใบเสร็จ & สแกนจาก Drive</button>
                 <button type="button" data-action="copy-next-month" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">คัดลอกแผนไปเดือนถัดไป (ล้างติ๊ก)</button>
                 <button type="button" data-action="export-csv" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">ส่งออก CSV เดือนนี้</button>
                 <button type="button" data-action="export-essential-csv" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">ส่งออก CSV ค่าใช้จ่ายจำเป็นทั้งปี</button>
+                <button type="button" data-action="export-receipts-csv" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">ส่งออก CSV รายการใบเสร็จ</button>
                 <button type="button" data-action="export-json" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">สำรองข้อมูลทั้งหมด (JSON)</button>
                 <button type="button" data-action="import-json" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">นำเข้าไฟล์สำรอง (JSON)</button>
               </div>
@@ -2645,6 +3064,14 @@
               <button
                 type="button"
                 data-action="set-view"
+                data-view="receipts"
+                class="px-3 py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${state.view === 'receipts'
+                  ? 'bg-[var(--tint-primary)] text-[var(--primary)] font-semibold'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}"
+              >ใบเสร็จ</button>
+              <button
+                type="button"
+                data-action="set-view"
                 data-view="year"
                 class="px-3 py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${state.view === 'year'
                   ? 'bg-[var(--secondary)] text-[var(--foreground)]'
@@ -2685,9 +3112,11 @@
                   </div>
                   <div class="my-1 border-t border-[var(--card-border)]"></div>
                   <button type="button" data-action="open-sync-modal" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ตั้งค่าซิงค์ Google Sheets</button>
+                  <button type="button" data-action="scan-drive-receipts" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">สแกนใบเสร็จใหม่จาก Drive</button>
                   <button type="button" data-action="copy-next-month" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">คัดลอกแผนไปเดือนถัดไป</button>
                   <button type="button" data-action="export-csv" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ส่งออก CSV เดือนนี้</button>
                   <button type="button" data-action="export-essential-csv" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ส่งออก CSV ค่าใช้จ่ายจำเป็นทั้งปี</button>
+                  <button type="button" data-action="export-receipts-csv" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ส่งออก CSV รายการใบเสร็จ</button>
                   <button type="button" data-action="export-json" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">สำรองข้อมูลทั้งหมด (JSON)</button>
                   <button type="button" data-action="import-json" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">นำเข้าไฟล์สำรอง (JSON)</button>
                 </div>
@@ -2697,7 +3126,7 @@
         </header>
 
         <main class="space-y-4">
-          ${state.view === 'month' ? renderMonthView() : (state.view === 'essential' ? renderEssentialView() : renderYearView())}
+          ${state.view === 'month' ? renderMonthView() : (state.view === 'essential' ? renderEssentialView() : (state.view === 'receipts' ? renderReceiptsView() : renderYearView()))}
         </main>
 
         <!-- Mobile Sticky Bottom Navigation Bar -->
@@ -2869,6 +3298,43 @@
         case 'set-view':
           state.view = btn.dataset.view;
           state.editingAmountId = null;
+          state.modal = null;
+          state.menuOpen = false;
+          render();
+          break;
+        case 'open-month-receipts': {
+          const curMonthThai = THAI_MONTHS_SHORT[state.selectedMonth] + ' ' + String(state.selectedYear).slice(-2);
+          const hasForMonth = (state.receipts || []).some(r => r.monthThai === curMonthThai);
+          state.receiptFilterMonth = hasForMonth ? curMonthThai : 'all';
+          state.view = 'receipts';
+          state.editingAmountId = null;
+          state.modal = null;
+          state.menuOpen = false;
+          render();
+          break;
+        }
+        case 'scan-drive-receipts':
+          state.menuOpen = false;
+          state.modal = null;
+          scanDriveReceiptsFromApp();
+          break;
+        case 'export-receipts-csv':
+          state.menuOpen = false;
+          state.modal = null;
+          exportReceiptsCSV();
+          render();
+          break;
+        case 'toggle-receipt-guide':
+          state.receiptSetupGuideOpen = !state.receiptSetupGuideOpen;
+          render();
+          break;
+        case 'filter-receipt-target':
+          state.receiptFilterTarget = btn.dataset.target || 'all';
+          render();
+          break;
+        case 'set-receipt-view-mode':
+          state.receiptViewMode = btn.dataset.mode === 'table' ? 'table' : 'grouped';
+          saveState();
           render();
           break;
         case 'toggle':
@@ -2980,6 +3446,13 @@
       }
     });
 
+    document.addEventListener('change', (e) => {
+      if (e.target.id === 'receipt-month-select') {
+        state.receiptFilterMonth = e.target.value || 'all';
+        render();
+      }
+    });
+
     // Debounced notes sync
     let notesSyncTimer = null;
     document.addEventListener('input', (e) => {
@@ -3011,6 +3484,17 @@
         notesSyncTimer = setTimeout(() => {
           queueMonthPush(yr, mIdx);
         }, 700);
+      } else if (e.target.id === 'receipt-search-input') {
+        const pos = e.target.selectionStart;
+        state.receiptSearch = e.target.value;
+        render();
+        const inp = document.getElementById('receipt-search-input');
+        if (inp) {
+          inp.focus();
+          if (typeof pos === 'number') {
+            try { inp.setSelectionRange(pos, pos); } catch (err) {}
+          }
+        }
       }
     });
 
