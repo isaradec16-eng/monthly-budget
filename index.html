@@ -32,6 +32,7 @@
       --accent: #F3DDD5;
       --success: #2C9670;
       --saving: #2B8A8A;
+      --essential: #B85D43;
       --warning: #CE7E29;
       --error: #C85650;
       --oros-hero-bg: linear-gradient(135deg, #FFF6F3 0%, #FCE7E0 100%);
@@ -39,6 +40,7 @@
       --oros-card-shadow: 0 2px 12px -2px rgba(178, 102, 88, 0.07);
       --oros-bar-fill: linear-gradient(90deg, #F0A395 0%, #D96F60 100%);
       --tint-primary: #FCECE8;
+      --tint-essential: #FBEAE2;
       --tint-success: #E8F6F0;
       --tint-warning: #FEF2E3;
       --tint-error: #FDECEB;
@@ -60,6 +62,7 @@
       --accent: #42322F;
       --success: #4AC095;
       --saving: #56B8B8;
+      --essential: #EB9A82;
       --warning: #E89D4C;
       --error: #E5736C;
       --oros-hero-bg: linear-gradient(135deg, #2D2220 0%, #3A2926 100%);
@@ -67,6 +70,7 @@
       --oros-card-shadow: 0 2px 14px -2px rgba(0, 0, 0, 0.28);
       --oros-bar-fill: linear-gradient(90deg, #F0A395 0%, #E58577 100%);
       --tint-primary: rgba(229, 133, 119, 0.16);
+      --tint-essential: rgba(235, 154, 130, 0.16);
       --tint-success: rgba(74, 192, 149, 0.16);
       --tint-warning: rgba(232, 157, 76, 0.16);
       --tint-error: rgba(229, 115, 108, 0.16);
@@ -170,7 +174,7 @@
               { id: uid(), name: 'ตกเบิก/โบนัส', checked: false, amount: 0, planned: 0, expr: '', note: '' }
             ],
         expenses: tpl
-          ? tpl.expenses.map(it => ({ id: uid(), name: it.name, checked: false, amount: it.amount, planned: it.amount, expr: '', note: '', isSaving: it.isSaving || undefined }))
+          ? tpl.expenses.map(it => ({ id: uid(), name: it.name, checked: false, amount: it.amount, planned: it.amount, expr: '', note: '', isSaving: it.isSaving || undefined, isEssential: typeof it.isEssential === 'boolean' ? it.isEssential : undefined }))
           : [
               { id: uid(), name: 'พ่อ-แม่', checked: false, amount: 0, planned: 0, expr: '', note: '' },
               { id: uid(), name: 'โทรศัพท์', checked: false, amount: 0, planned: 0, expr: '', note: '' },
@@ -305,6 +309,9 @@
       selectedMonth: new Date().getMonth(),
       view: 'month',
       expenseFilter: 'all',
+      essentialRules: {}, // { [normalizedCategory]: true | false }
+      essentialTableMode: 'monthly', // 'monthly' | 'matrix'
+      essentialAddOpen: false,
       editingAmountId: null,
       editingAmountDraft: '',
       editingAmountError: '',
@@ -367,6 +374,12 @@
               : Object.keys(parsed.years).sort()[0];
             state.selectedMonth = typeof parsed.selectedMonth === 'number' ? parsed.selectedMonth : new Date().getMonth();
             state.hintDismissed = Boolean(parsed.hintDismissed);
+            if (parsed.essentialRules && typeof parsed.essentialRules === 'object') {
+              state.essentialRules = parsed.essentialRules;
+            }
+            if (parsed.essentialTableMode && ['monthly', 'matrix'].includes(parsed.essentialTableMode)) {
+              state.essentialTableMode = parsed.essentialTableMode;
+            }
             if (parsed.fontMode && ['pair', 'sarabun', 'prompt'].includes(parsed.fontMode)) {
               state.fontMode = parsed.fontMode;
             }
@@ -396,6 +409,8 @@
           selectedYear: state.selectedYear,
           selectedMonth: state.selectedMonth,
           hintDismissed: state.hintDismissed,
+          essentialRules: state.essentialRules,
+          essentialTableMode: state.essentialTableMode,
           fontMode: state.fontMode,
           themeMode: state.themeMode,
           lastSyncTime: state.lastSyncTime,
@@ -539,6 +554,9 @@
             state.selectedMonth = activeM;
           }
         }
+        if (data.essentialRules && typeof data.essentialRules === 'object') {
+          state.essentialRules = Object.assign({}, state.essentialRules, data.essentialRules);
+        }
         state.lastSyncTime = data.serverTime || new Date().toLocaleTimeString('th-TH');
         state.spreadsheetName = data.spreadsheetName || '';
         state.syncStatus = 'synced';
@@ -558,6 +576,15 @@
           showToast('ดึงข้อมูลไม่สำเร็จ: ' + state.syncError);
         }
         return false;
+      }
+    }
+
+    async function syncEssentialRulesToSheet() {
+      if (!isSheetConnected()) return;
+      try {
+        await gsheetPost({ action: 'save_essential_config', essentialRules: state.essentialRules });
+      } catch (e) {
+        // Ignore gracefully if user hasn't redeployed Code.gs yet (localStorage already saved)
       }
     }
 
@@ -618,10 +645,114 @@
       return Boolean(it && (it.isSaving || /ออม/.test(String(it.name || ''))));
     }
 
+    function normalizeYearlyCategory(rawName) {
+      const n = String(rawName || '').trim();
+      if (!n) return 'อื่นๆ';
+      if (/^(ค่า)?น้ำมัน(รถ)?\s*\d*$/.test(n)) {
+        return 'ค่าน้ำมัน';
+      }
+      return n;
+    }
+
+    function isDefaultEssentialCategory(catName) {
+      const n = String(catName || '').trim();
+      if (!n) return false;
+      return /พ่อ|แม่|โทรศัพท์|มือถือ|เน็ต|อินเทอร์เน็ต|น้ำมัน|หอ|เช่า|บ้าน|ค่าไฟ|ค่าน้ำ|กยศ|อาหาร|ประกัน|ค่างวด|เดินทาง|รักษา|ยา/.test(n);
+    }
+
+    function isEssentialCategory(catName) {
+      const cat = normalizeYearlyCategory(catName);
+      if (state.essentialRules && Object.prototype.hasOwnProperty.call(state.essentialRules, cat)) {
+        return Boolean(state.essentialRules[cat]);
+      }
+      return isDefaultEssentialCategory(cat);
+    }
+
+    function isEssentialItem(it) {
+      if (!it || isSavingsItem(it)) return false;
+      if (typeof it.isEssential === 'boolean') return it.isEssential;
+      return isEssentialCategory(it.name);
+    }
+
+    function toggleEssentialCategory(catName) {
+      const cat = normalizeYearlyCategory(catName);
+      const nextVal = !isEssentialCategory(cat);
+      state.essentialRules[cat] = nextVal;
+      // Clear per-item overrides in this category for the current year so category toggle is consistent
+      const months = state.years[state.selectedYear] || [];
+      for (const m of months) {
+        for (const it of (m.expenses || [])) {
+          if (!isSavingsItem(it) && normalizeYearlyCategory(it.name) === cat) {
+            delete it.isEssential;
+          }
+        }
+      }
+      saveState();
+      render();
+      syncEssentialRulesToSheet();
+      showToast(nextVal ? ('จัด "' + cat + '" เป็นค่าใช้จ่ายจำเป็นแล้ว') : ('นำ "' + cat + '" ออกจากค่าใช้จ่ายจำเป็นแล้ว'));
+    }
+
+    const CHART_PALETTE = [
+      '#D96F60', '#2B8A8A', '#CE7E29', '#7B6D9E', '#3A8E7A',
+      '#C95D7A', '#5E81AC', '#A66F4C', '#6A994E', '#B56576'
+    ];
+
+    function buildDonutSvg(segments, centerTop, centerBottom, size) {
+      const dim = size || 172;
+      const cx = dim / 2;
+      const cy = dim / 2;
+      const r = dim * 0.36;
+      const strokeW = dim * 0.145;
+      const circ = 2 * Math.PI * r;
+      const total = segments.reduce((acc, s) => acc + Math.max(0, s.value), 0);
+
+      if (total <= 0) {
+        return `
+          <svg viewBox="0 0 ${dim} ${dim}" class="w-40 h-40 shrink-0" role="img" aria-label="ไม่มีข้อมูลกราฟ">
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--secondary)" stroke-width="${strokeW}" />
+            <text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">ยังไม่มีข้อมูล</text>
+          </svg>
+        `;
+      }
+
+      let offset = 0;
+      const arcs = segments.filter(s => s.value > 0).map(s => {
+        const frac = s.value / total;
+        const len = Math.max(1.5, frac * circ);
+        const dashArray = `${Math.max(0.5, len - (segments.length > 1 ? 1.5 : 0))} ${circ}`;
+        const dashOffset = -offset;
+        offset += frac * circ;
+        const pct = Math.round(frac * 1000) / 10;
+        return `
+          <circle
+            cx="${cx}" cy="${cy}" r="${r}"
+            fill="none"
+            stroke="${s.color}"
+            stroke-width="${strokeW}"
+            stroke-dasharray="${dashArray}"
+            stroke-dashoffset="${dashOffset}"
+            transform="rotate(-90 ${cx} ${cy})"
+          ><title>${esc(s.label)}: ฿${fmt(s.value)} (${pct}%)</title></circle>
+        `;
+      }).join('');
+
+      return `
+        <svg viewBox="0 0 ${dim} ${dim}" class="w-40 h-40 sm:w-44 sm:h-44 shrink-0" role="img" aria-label="กราฟวงกลมสัดส่วนค่าใช้จ่าย">
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--secondary)" stroke-width="${strokeW}" />
+          ${arcs}
+          <text x="${cx}" y="${cy - 5}" text-anchor="middle" fill="var(--muted-foreground)" font-size="11">${esc(centerTop)}</text>
+          <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--foreground)" font-size="14" font-weight="700">${esc(centerBottom)}</text>
+        </svg>
+      `;
+    }
+
     function calcMonthStats(m) {
       let incPaid = 0, incWait = 0, expPaid = 0, expWait = 0;
       let spendPaid = 0, spendWait = 0, savPaid = 0, savWait = 0;
+      let essPaid = 0, essWait = 0, otherPaid = 0, otherWait = 0;
       let incDoneCnt = 0, expDoneCnt = 0, savDoneCnt = 0, savTotalCnt = 0;
+      let essDoneCnt = 0, essTotalCnt = 0, otherDoneCnt = 0, otherTotalCnt = 0;
       for (const it of m.incomes) {
         if (it.checked) { incPaid += it.amount; incDoneCnt++; }
         else { incWait += it.amount; }
@@ -637,6 +768,15 @@
         } else {
           if (it.checked) spendPaid += it.amount;
           else spendWait += it.amount;
+          if (isEssentialItem(it)) {
+            essTotalCnt++;
+            if (it.checked) { essPaid += it.amount; essDoneCnt++; }
+            else { essWait += it.amount; }
+          } else {
+            otherTotalCnt++;
+            if (it.checked) { otherPaid += it.amount; otherDoneCnt++; }
+            else { otherWait += it.amount; }
+          }
         }
       }
       const actualRemaining = incPaid - expPaid;
@@ -644,13 +784,18 @@
       const totalExp = expPaid + expWait;
       const spendTotal = spendPaid + spendWait;
       const savTotal = savPaid + savWait;
+      const essTotal = essPaid + essWait;
+      const otherTotal = otherPaid + otherWait;
       const projectedRemaining = totalInc - totalExp;
       const paidPct = totalExp > 0 ? Math.min(100, Math.round((expPaid / totalExp) * 100)) : (expDoneCnt > 0 ? 100 : 0);
       const spendPaidPct = spendTotal > 0 ? Math.min(100, Math.round((spendPaid / spendTotal) * 100)) : 0;
+      const essPaidPct = essTotal > 0 ? Math.min(100, Math.round((essPaid / essTotal) * 100)) : 0;
       return {
         incPaid, incWait, totalInc,
         expPaid, expWait, totalExp,
         spendPaid, spendWait, spendTotal, spendPaidPct,
+        essPaid, essWait, essTotal, essPaidPct, essDoneCnt, essTotalCnt,
+        otherPaid, otherWait, otherTotal, otherDoneCnt, otherTotalCnt,
         savPaid, savWait, savTotal,
         savDoneCnt, savTotalCnt,
         actualRemaining, projectedRemaining,
@@ -737,7 +882,7 @@
       render();
     }
 
-    function addItem(section, name, rawAmount, checked) {
+    function addItem(section, name, rawAmount, checked, isEssentialOpt) {
       const cleanName = name.trim();
       if (!cleanName) return false;
       const res = evaluateMath(rawAmount);
@@ -748,7 +893,7 @@
       const m = currentMonthData();
       const isSav = section === 'savings';
       const targetSec = isSav ? 'expenses' : section;
-      m[targetSec].push({
+      const newItem = {
         id: uid(),
         name: cleanName,
         checked: Boolean(checked),
@@ -757,13 +902,54 @@
         expr: res.expr,
         note: '',
         isSaving: isSav || undefined
-      });
+      };
+      if (targetSec === 'expenses' && !isSav && typeof isEssentialOpt === 'boolean') {
+        newItem.isEssential = isEssentialOpt;
+      }
+      m[targetSec].push(newItem);
       state.addingSection = null;
       state.modal = null;
       saveState();
       render();
       queueMonthPush(state.selectedYear, state.selectedMonth);
       showToast('เพิ่มรายการ "' + cleanName + '" แล้ว');
+      return true;
+    }
+
+    function addEssentialExpense(name, rawAmount, applyAllMonths) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) return false;
+      const res = evaluateMath(rawAmount);
+      if (!res.ok) {
+        showToast(res.error);
+        return false;
+      }
+      const cat = normalizeYearlyCategory(cleanName);
+      state.essentialRules[cat] = true;
+      const yr = state.selectedYear;
+      const months = state.years[yr];
+      const startM = applyAllMonths ? 0 : state.selectedMonth;
+      const endM = applyAllMonths ? 11 : state.selectedMonth;
+      for (let i = startM; i <= endM; i++) {
+        months[i].expenses.push({
+          id: uid(),
+          name: cleanName,
+          checked: false,
+          amount: res.value,
+          planned: res.value,
+          expr: res.expr,
+          note: '',
+          isEssential: true
+        });
+        queueMonthPush(yr, i);
+      }
+      state.essentialAddOpen = false;
+      saveState();
+      render();
+      syncEssentialRulesToSheet();
+      showToast(applyAllMonths
+        ? ('เพิ่มค่าใช้จ่ายจำเป็น "' + cleanName + '" ทั้ง 12 เดือนแล้ว')
+        : ('เพิ่มค่าใช้จ่ายจำเป็น "' + cleanName + '" ในเดือน' + THAI_MONTHS[state.selectedMonth] + 'แล้ว'));
       return true;
     }
 
@@ -799,7 +985,8 @@
           planned: it.amount,
           expr: it.expr,
           note: '',
-          isSaving: it.isSaving || undefined
+          isSaving: it.isSaving || undefined,
+          isEssential: typeof it.isEssential === 'boolean' ? it.isEssential : undefined
         })),
         notes: ''
       };
@@ -814,7 +1001,7 @@
     }
 
     function exportJSON() {
-      const blob = new Blob([JSON.stringify({ years: state.years }, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ years: state.years, essentialRules: state.essentialRules }, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -835,6 +1022,8 @@
         ['คงเหลือจริง', st.actualRemaining.toFixed(2)],
         ['รายรับเข้าแล้ว', st.incPaid.toFixed(2)],
         ['รายรับรอเข้า', st.incWait.toFixed(2)],
+        ['ค่าใช้จ่ายจำเป็น (รวมแผน)', st.essTotal.toFixed(2)],
+        ['รายจ่ายทั่วไป (รวมแผน)', st.otherTotal.toFixed(2)],
         ['รายจ่ายแล้ว', st.spendPaid.toFixed(2)],
         ['รายจ่ายค้างจ่าย', st.spendWait.toFixed(2)],
         ['ออมแล้ว', st.savPaid.toFixed(2)],
@@ -849,7 +1038,7 @@
         rows.push(['ออม', it.checked ? 'ออมแล้ว' : 'รอออม', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
       }
       for (const it of m.expenses.filter(x => !isSavingsItem(x))) {
-        rows.push(['รายจ่าย', it.checked ? 'จ่ายแล้ว' : 'ค้างจ่าย', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
+        rows.push([isEssentialItem(it) ? 'ค่าใช้จ่ายจำเป็น' : 'รายจ่ายทั่วไป', it.checked ? 'จ่ายแล้ว' : 'ค้างจ่าย', it.name, it.amount.toFixed(2), [it.expr, it.note].filter(Boolean).join(' ')]);
       }
       const csv = '\uFEFF' + rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -865,6 +1054,44 @@
       showToast('ส่งออก CSV เดือนนี้แล้ว');
     }
 
+    function exportEssentialCSV() {
+      const months = state.years[state.selectedYear] || [];
+      const essMap = {};
+      const monthTotals = Array(12).fill(0);
+      for (let i = 0; i < 12; i++) {
+        for (const it of (months[i] ? months[i].expenses : [])) {
+          if (!isEssentialItem(it)) continue;
+          const key = normalizeYearlyCategory(it.name);
+          if (!essMap[key]) essMap[key] = Array(12).fill(0);
+          essMap[key][i] += it.amount;
+          monthTotals[i] += it.amount;
+        }
+      }
+      const activeMonths = monthTotals.filter(v => v > 0).length || 1;
+      const rows = [
+        ['บัญชีค่าใช้จ่ายจำเป็นประจำปี ' + state.selectedYear],
+        ['รายการ', ...THAI_MONTHS_SHORT, 'รวมทั้งปี', 'เฉลี่ย/เดือน']
+      ];
+      Object.entries(essMap)
+        .sort((a, b) => b[1].reduce((x, y) => x + y, 0) - a[1].reduce((x, y) => x + y, 0))
+        .forEach(([name, arr]) => {
+          const sum = arr.reduce((x, y) => x + y, 0);
+          rows.push([name, ...arr.map(v => v.toFixed(2)), sum.toFixed(2), (sum / activeMonths).toFixed(2)]);
+        });
+      const grandTotal = monthTotals.reduce((x, y) => x + y, 0);
+      rows.push(['รวมค่าใช้จ่ายจำเป็น', ...monthTotals.map(v => v.toFixed(2)), grandTotal.toFixed(2), (grandTotal / activeMonths).toFixed(2)]);
+
+      const csv = '\uFEFF' + rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'essential-expenses-' + state.selectedYear + '.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('ส่งออก CSV บัญชีค่าใช้จ่ายจำเป็นทั้งปีแล้ว');
+    }
+
     function triggerImportJSON() {
       const input = document.createElement('input');
       input.type = 'file';
@@ -878,6 +1105,9 @@
             const data = JSON.parse(reader.result);
             if (!data || !data.years || typeof data.years !== 'object') throw new Error('invalid');
             state.years = data.years;
+            if (data.essentialRules && typeof data.essentialRules === 'object') {
+              state.essentialRules = data.essentialRules;
+            }
             const yrs = Object.keys(state.years).sort();
             state.selectedYear = yrs[0];
             state.selectedMonth = 0;
@@ -912,6 +1142,7 @@
       }
 
       const isSav = !isIncome && isSavingsItem(it);
+      const isEss = !isIncome && !isSav && isEssentialItem(it);
       const checkboxBg = it.checked
         ? (isIncome
             ? 'bg-[var(--success)] border-[var(--success)] text-[var(--primary-foreground)]'
@@ -949,6 +1180,7 @@
                 class="text-left text-sm font-medium truncate max-w-full cursor-pointer hover:underline text-[var(--foreground)]"
                 title="แตะเพื่อแก้ไขชื่อ หมายเหตุ หรือลบรายการ"
               >${rowNum ? `<span class="text-xs text-[var(--muted-foreground)] font-normal mr-1 tabular-nums">${rowNum}.</span>` : ''}${esc(it.name)}</button>
+              ${isEss ? `<span class="text-[11px] px-1.5 py-0.5 rounded bg-[var(--tint-essential)] text-[var(--essential)] font-medium">จำเป็น</span>` : ''}
               ${!it.checked && it.amount > 0 ? `<span class="text-xs px-1.5 py-0.5 rounded bg-[var(--tint-warning)] text-[var(--warning)] font-medium">${isIncome ? 'รอเข้า' : (isSav ? 'รอออม' : 'ค้างจ่าย')}</span>` : ''}
             </div>
             ${(it.expr || it.note || hasDiff) ? `
@@ -1046,11 +1278,19 @@
             />
             <button type="submit" class="sm:col-span-2 px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold cursor-pointer">เพิ่ม</button>
           </div>
-          <div class="flex items-center justify-between text-xs">
-            <label class="flex items-center gap-2 text-[var(--muted-foreground)] cursor-pointer">
-              <input type="checkbox" name="checked" class="accent-[var(--primary)] w-4 h-4 rounded" />
-              <span>${isIncome ? 'ติ๊กเข้าบัญชีแล้วทันที' : (isSav ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
-            </label>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="flex items-center gap-2 text-[var(--muted-foreground)] cursor-pointer">
+                <input type="checkbox" name="checked" class="accent-[var(--primary)] w-4 h-4 rounded" />
+                <span>${isIncome ? 'ติ๊กเข้าบัญชีแล้วทันที' : (isSav ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
+              </label>
+              ${!isIncome && !isSav ? `
+                <label class="flex items-center gap-2 text-[var(--essential)] cursor-pointer font-medium">
+                  <input type="checkbox" name="isEssential" checked class="accent-[var(--primary)] w-4 h-4 rounded" />
+                  <span>ค่าใช้จ่ายจำเป็น</span>
+                </label>
+              ` : ''}
+            </div>
             <button type="button" data-action="close-add" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">ยกเลิก</button>
           </div>
         </form>
@@ -1064,9 +1304,12 @@
 
       const savingsItems = m.expenses.filter(isSavingsItem);
       const spendingItems = m.expenses.filter(it => !isSavingsItem(it));
+      const essentialCount = spendingItems.filter(isEssentialItem).length;
       const pendingCount = spendingItems.filter(x => !x.checked && x.amount > 0).length;
       const paidCount = spendingItems.filter(x => x.checked).length;
       const filteredExpenses = spendingItems.filter(it => {
+        if (state.expenseFilter === 'essential') return isEssentialItem(it);
+        if (state.expenseFilter === 'other') return !isEssentialItem(it);
         if (state.expenseFilter === 'pending') return !it.checked;
         if (state.expenseFilter === 'paid') return it.checked;
         return true;
@@ -1175,8 +1418,8 @@
                 <div class="oros-bar h-full rounded-full transition-all duration-300" style="width: ${st.spendPaidPct}%"></div>
               </div>
               <div class="flex items-center justify-between gap-1 text-xs">
-                <span class="text-[var(--muted-foreground)]">ค้างจ่าย</span>
-                <span class="font-amount font-semibold ${st.spendWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">฿${fmt(st.spendWait)}</span>
+                <span class="text-[var(--muted-foreground)] truncate">จำเป็น <strong class="text-[var(--essential)] font-amount">฿${fmt(st.essTotal)}</strong></span>
+                <span class="font-amount font-semibold shrink-0 ${st.spendWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${st.spendWait > 0 ? 'ค้าง ' + fmt(st.spendWait) : 'ครบแล้ว'}</span>
               </div>
             </div>
           </div>
@@ -1298,12 +1541,21 @@
               <div class="flex items-center gap-2">
                 <span class="w-2.5 h-2.5 rounded-full bg-[var(--primary)]"></span>
                 <h2 class="text-sm font-semibold">สรุปการใช้จ่าย</h2>
+                <button
+                  type="button"
+                  data-action="set-view"
+                  data-view="essential"
+                  class="text-[11px] px-2 py-0.5 rounded-full bg-[var(--tint-essential)] text-[var(--essential)] font-medium hover:opacity-85 cursor-pointer"
+                  title="เปิดดูสรุปบัญชีค่าใช้จ่ายจำเป็นทั้งปี"
+                >ดูสรุปจำเป็น →</button>
               </div>
 
-              <div class="flex items-center gap-2">
-                <div class="inline-flex rounded-xl bg-[var(--secondary)] p-0.5 text-xs">
+              <div class="flex items-center gap-2 flex-wrap">
+                <div class="inline-flex rounded-xl bg-[var(--secondary)] p-0.5 text-xs overflow-x-auto max-w-full">
                   ${[
                     ['all', 'ทั้งหมด'],
+                    ['essential', 'จำเป็น (' + essentialCount + ')'],
+                    ['other', 'ทั่วไป'],
                     ['pending', 'ค้างจ่าย' + (pendingCount ? ' (' + pendingCount + ')' : '')],
                     ['paid', 'จ่ายแล้ว (' + paidCount + ')']
                   ].map(([key, text]) => `
@@ -1311,7 +1563,7 @@
                       type="button"
                       data-action="filter-expense"
                       data-filter="${key}"
-                      class="px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${state.expenseFilter === key
+                      class="shrink-0 px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${state.expenseFilter === key
                         ? 'bg-[var(--card)] text-[var(--foreground)] font-medium shadow-sm'
                         : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}"
                     >${text}</button>
@@ -1335,8 +1587,9 @@
             ${renderAddForm('expenses')}
 
             <div class="px-4 py-3 bg-[var(--tint-soft)] border-t border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div class="flex items-center gap-3 tabular-nums">
-                <span class="text-[var(--muted-foreground)]">จ่ายแล้ว <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.spendPaid)}</strong></span>
+              <div class="flex flex-wrap items-center gap-3 tabular-nums">
+                <span class="text-[var(--muted-foreground)]">จำเป็น <strong class="text-[var(--essential)] font-amount">฿${fmt(st.essTotal)}</strong></span>
+                <span class="text-[var(--muted-foreground)]">ทั่วไป <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.otherTotal)}</strong></span>
                 <span class="text-[var(--muted-foreground)]">ค้างจ่าย <strong class="${st.spendWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'} font-amount">฿${fmt(st.spendWait)}</strong></span>
               </div>
               <span class="text-[var(--muted-foreground)] tabular-nums">รวมแผน <strong class="text-[var(--foreground)] font-amount">฿${fmt(st.spendTotal)}</strong></span>
@@ -1346,13 +1599,447 @@
       `;
     }
 
-    function normalizeYearlyCategory(rawName) {
-      const n = String(rawName || '').trim();
-      if (!n) return 'อื่นๆ';
-      if (/^(ค่า)?น้ำมัน(รถ)?\s*\d*$/.test(n)) {
-        return 'ค่าน้ำมัน';
+    function renderEssentialView() {
+      const months = state.years[state.selectedYear] || [];
+      const stats = months.map(m => calcMonthStats(m));
+
+      // Collect all spending categories across all 12 months
+      const allCats = {};
+      const essMatrix = {};
+      let sumInc = 0, sumSpend = 0, sumSav = 0;
+      let sumEssPaid = 0, sumEssWait = 0, sumEssTotal = 0;
+      let sumOtherTotal = 0;
+
+      for (let i = 0; i < 12; i++) {
+        const s = stats[i];
+        sumInc += s.totalInc;
+        sumSpend += s.spendTotal;
+        sumSav += s.savTotal;
+        sumEssPaid += s.essPaid;
+        sumEssWait += s.essWait;
+        sumEssTotal += s.essTotal;
+        sumOtherTotal += s.otherTotal;
+
+        for (const it of (months[i] ? months[i].expenses : [])) {
+          if (isSavingsItem(it)) continue;
+          const cat = normalizeYearlyCategory(it.name);
+          if (!allCats[cat]) {
+            allCats[cat] = { name: cat, total: 0, paid: 0, essential: isEssentialCategory(cat), count: 0 };
+          }
+          allCats[cat].total += it.amount;
+          if (it.checked) allCats[cat].paid += it.amount;
+          if (it.amount > 0) allCats[cat].count++;
+
+          if (isEssentialItem(it)) {
+            if (!essMatrix[cat]) {
+              essMatrix[cat] = { name: cat, months: Array(12).fill(0), paid: 0, total: 0 };
+            }
+            essMatrix[cat].months[i] += it.amount;
+            essMatrix[cat].total += it.amount;
+            if (it.checked) essMatrix[cat].paid += it.amount;
+          }
+        }
       }
-      return n;
+
+      const activeMonthIndices = stats
+        .map((s, idx) => ({ idx, val: s.essTotal }))
+        .filter(x => x.val > 0);
+      const activeCount = activeMonthIndices.length || 1;
+      const avgEssMonth = sumEssTotal / activeCount;
+      let maxM = null, minM = null;
+      for (const x of activeMonthIndices) {
+        if (!maxM || x.val > maxM.val) maxM = x;
+        if (!minM || x.val < minM.val) minM = x;
+      }
+
+      const essToIncPct = sumInc > 0 ? Math.round((sumEssTotal / sumInc) * 1000) / 10 : 0;
+      const essToSpendPct = sumSpend > 0 ? Math.round((sumEssTotal / sumSpend) * 1000) / 10 : 0;
+      const emergencyFund6m = avgEssMonth * 6;
+
+      // Category toggle list sorted by essential first then amount
+      const allCatList = Object.values(allCats).sort((a, b) => {
+        if (a.essential !== b.essential) return a.essential ? -1 : 1;
+        return b.total - a.total;
+      });
+
+      // Essential breakdown for Donut & Matrix
+      const essCatList = Object.values(essMatrix)
+        .filter(c => c.total > 0)
+        .sort((a, b) => b.total - a.total)
+        .map((c, idx) => ({
+          ...c,
+          color: CHART_PALETTE[idx % CHART_PALETTE.length],
+          pct: sumEssTotal > 0 ? Math.round((c.total / sumEssTotal) * 1000) / 10 : 0,
+          avg: c.total / activeCount
+        }));
+
+      const donutSvg = buildDonutSvg(
+        essCatList.map(c => ({ label: c.name, value: c.total, color: c.color })),
+        'จำเป็นทั้งปี',
+        '฿' + fmtCompact(sumEssTotal),
+        180
+      );
+
+      // 12-Month Stacked Bar Chart (Essential vs Other + Average Line)
+      const maxBarVal = Math.max(1000, ...stats.map(s => s.spendTotal));
+      const chartH = 200;
+      const topPad = 16;
+      const bottomPad = 28;
+      const plotH = chartH - topPad - bottomPad;
+      const colW = 46;
+      const leftPad = 46;
+      const svgW = leftPad + 12 * colW + 12;
+      const avgY = topPad + plotH * (1 - Math.min(1, avgEssMonth / maxBarVal));
+
+      const gridTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+        y: topPad + plotH * (1 - f),
+        label: fmtCompact(maxBarVal * f)
+      }));
+
+      const stackedBarsSvg = stats.map((s, idx) => {
+        const x0 = leftPad + idx * colW + 10;
+        const barW = 24;
+        const essH = (s.essTotal / maxBarVal) * plotH;
+        const otherH = (s.otherTotal / maxBarVal) * plotH;
+        const essY = topPad + plotH - essH;
+        const otherY = essY - otherH;
+        const isCurrent = idx === state.selectedMonth;
+        return `
+          <g class="cursor-pointer" data-action="jump-month" data-month="${idx}">
+            <title>${THAI_MONTHS[idx]} ${state.selectedYear}: จำเป็น ฿${fmt(s.essTotal)} | ทั่วไป ฿${fmt(s.otherTotal)} | รวมจ่าย ฿${fmt(s.spendTotal)}</title>
+            <rect x="${x0 - 5}" y="${topPad}" width="${barW + 10}" height="${plotH}" rx="4" fill="${isCurrent ? 'var(--tint-soft)' : 'transparent'}" />
+            ${otherH > 0 ? `<rect x="${x0}" y="${otherY}" width="${barW}" height="${Math.max(0, otherH)}" rx="3" fill="var(--accent)" />` : ''}
+            ${essH > 0 ? `<rect x="${x0}" y="${essY}" width="${barW}" height="${Math.max(0, essH)}" rx="3" fill="var(--primary)" />` : ''}
+            <text x="${x0 + barW / 2}" y="${chartH - 8}" text-anchor="middle" fill="${isCurrent ? 'var(--primary)' : 'var(--muted-foreground)'}" font-weight="${isCurrent ? '700' : '400'}" font-size="11">${THAI_MONTHS_SHORT[idx]}</text>
+          </g>
+        `;
+      }).join('');
+
+      // 100% Income allocation bar
+      const allocBase = Math.max(sumInc, sumEssTotal + sumOtherTotal + sumSav, 1);
+      const remainPos = Math.max(0, sumInc - sumEssTotal - sumOtherTotal - sumSav);
+      const pctEssInc = Math.round((sumEssTotal / allocBase) * 1000) / 10;
+      const pctOtherInc = Math.round((sumOtherTotal / allocBase) * 1000) / 10;
+      const pctSavInc = Math.round((sumSav / allocBase) * 1000) / 10;
+      const pctRemInc = Math.max(0, Math.round((remainPos / allocBase) * 1000) / 10);
+
+      return `
+        <!-- Essential Header & Category Picker -->
+        <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2.5">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-full bg-[var(--essential)]"></span>
+                <h2 class="text-sm sm:text-base font-bold font-heading">บัญชีค่าใช้จ่ายจำเป็น · ปี ${state.selectedYear}</h2>
+              </div>
+              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">แตะชื่อหมวดหมู่ด้านล่างเพื่อเลือกหรือยกเลิกรายการที่นับเป็น "ค่าใช้จ่ายจำเป็น" (อัปเดตทั้ง 12 เดือนทันที)</p>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                data-action="toggle-essential-add"
+                class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm cursor-pointer"
+              >+ เพิ่มรายการจำเป็น</button>
+              <button
+                type="button"
+                data-action="export-essential-csv"
+                class="px-3 py-1.5 rounded-xl text-xs font-medium bg-[var(--secondary)] hover:bg-[var(--accent)] text-[var(--foreground)] cursor-pointer"
+              >ส่งออก CSV ทั้งปี</button>
+            </div>
+          </div>
+
+          ${state.essentialAddOpen ? `
+            <form data-form="add-essential" class="fade-in p-3.5 rounded-xl bg-[var(--tint-soft)] border border-[var(--border)] space-y-2.5">
+              <div class="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <input
+                  id="essential-add-name"
+                  name="name"
+                  type="text"
+                  required
+                  placeholder="ชื่อค่าใช้จ่ายจำเป็น เช่น ค่าเน็ตบ้าน, ประกันชีวิต, ค่าน้ำ"
+                  class="sm:col-span-6 px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]"
+                />
+                <input
+                  name="amount"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="ยอดต่อเดือน (เช่น 599)"
+                  class="sm:col-span-4 px-3 py-2 text-sm font-mono tabular-nums rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]"
+                />
+                <button type="submit" class="sm:col-span-2 px-3 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold cursor-pointer">บันทึก</button>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <label class="flex items-center gap-2 text-[var(--foreground)] cursor-pointer">
+                  <input type="checkbox" name="applyAllMonths" checked class="accent-[var(--primary)] w-4 h-4 rounded" />
+                  <span>เพิ่มรายการนี้ให้ครบทั้ง 12 เดือนของปี ${state.selectedYear}</span>
+                </label>
+                <button type="button" data-action="toggle-essential-add" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">ปิด</button>
+              </div>
+            </form>
+          ` : ''}
+
+          <div class="flex flex-wrap gap-1.5 pt-1">
+            ${allCatList.map(c => `
+              <button
+                type="button"
+                data-action="toggle-essential-cat"
+                data-category="${esc(c.name)}"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border cursor-pointer transition-colors ${c.essential
+                  ? 'bg-[var(--tint-essential)] border-[var(--primary)] text-[var(--essential)]'
+                  : 'bg-[var(--background)] border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}"
+                title="แตะเพื่อสลับสถานะค่าใช้จ่ายจำเป็น"
+              >
+                <span class="w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] ${c.essential ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'border border-[var(--placeholder)]'}">${c.essential ? '✓' : ''}</span>
+                <span>${esc(c.name)}</span>
+                ${c.total > 0 ? `<span class="font-amount opacity-75">฿${fmtCompact(c.total)}</span>` : ''}
+              </button>
+            `).join('')}
+          </div>
+        </section>
+
+        <!-- 4 KPI Cards -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div class="oros-hero border rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">ค่าใช้จ่ายจำเป็นทั้งปี</div>
+            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--primary)]">฿${fmt(sumEssTotal)}</div>
+            <div class="mt-2 pt-2 border-t border-[var(--border)] flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+              <span>จ่ายแล้ว <strong class="text-[var(--foreground)] font-amount">฿${fmtCompact(sumEssPaid)}</strong></span>
+              <span class="${sumEssWait > 0 ? 'text-[var(--warning)] font-semibold' : ''}">${sumEssWait > 0 ? 'ค้าง ' + fmtCompact(sumEssWait) : 'จ่ายครบ'}</span>
+            </div>
+          </div>
+
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">เฉลี่ยจำเป็น / เดือน</div>
+            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--foreground)]">฿${fmt(avgEssMonth)}</div>
+            <div class="mt-2 pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)] truncate">
+              ${maxM && minM ? `สูงสุด ${THAI_MONTHS_SHORT[maxM.idx]} (${fmtCompact(maxM.val)}) · ต่ำสุด ${THAI_MONTHS_SHORT[minM.idx]}` : 'คำนวณจากเดือนที่มีข้อมูล'}
+            </div>
+          </div>
+
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-medium text-[var(--muted-foreground)]">สัดส่วนต่อรายรับ</span>
+              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium ${essToIncPct <= 50 ? 'bg-[var(--tint-success)] text-[var(--success)]' : (essToIncPct <= 70 ? 'bg-[var(--tint-warning)] text-[var(--warning)]' : 'bg-[var(--tint-error)] text-[var(--error)]')}">
+                ${essToIncPct <= 50 ? 'คล่องตัวดี' : (essToIncPct <= 70 ? 'ปานกลาง' : 'ค่อนข้างสูง')}
+              </span>
+            </div>
+            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--essential)]">${essToIncPct}%</div>
+            <div class="mt-2 pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)]">
+              คิดเป็น <strong class="text-[var(--foreground)]">${essToSpendPct}%</strong> ของรายจ่ายทั้งหมด
+            </div>
+          </div>
+
+          <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4 flex flex-col justify-between">
+            <div class="text-xs font-medium text-[var(--muted-foreground)]">เงินสำรองฉุกเฉิน (6 ด.)</div>
+            <div class="mt-1.5 text-xl sm:text-2xl font-bold font-heading tabular-nums text-[var(--saving)]">฿${fmt(emergencyFund6m)}</div>
+            <div class="mt-2 pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)]">
+              เฉลี่ยจำเป็น ฿${fmtCompact(avgEssMonth)} × 6 เดือน
+            </div>
+          </div>
+        </div>
+
+        <!-- 100% Income Structure Allocation Bar -->
+        <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold">โครงสร้างการใช้เงินทั้งปี ${state.selectedYear}</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">เทียบค่าใช้จ่ายจำเป็น · รายจ่ายทั่วไป · ออม · เงินคงเหลือ จากรายรับรวม ฿${fmt(sumInc)}</p>
+            </div>
+            <span class="text-xs font-medium text-[var(--muted-foreground)]">เกณฑ์แนะนำ 50 / 30 / 20</span>
+          </div>
+          <div class="w-full h-3.5 rounded-full bg-[var(--secondary)] overflow-hidden flex">
+            ${pctEssInc > 0 ? `<div style="width:${pctEssInc}%" class="bg-[var(--primary)] h-full" title="ค่าใช้จ่ายจำเป็น ${pctEssInc}%"></div>` : ''}
+            ${pctOtherInc > 0 ? `<div style="width:${pctOtherInc}%" class="bg-[var(--warning)] h-full opacity-80" title="รายจ่ายทั่วไป ${pctOtherInc}%"></div>` : ''}
+            ${pctSavInc > 0 ? `<div style="width:${pctSavInc}%" class="bg-[var(--saving)] h-full" title="ออม ${pctSavInc}%"></div>` : ''}
+            ${pctRemInc > 0 ? `<div style="width:${pctRemInc}%" class="bg-[var(--success)] h-full opacity-70" title="คงเหลือ ${pctRemInc}%"></div>` : ''}
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-sm bg-[var(--primary)] shrink-0"></span>
+              <span class="text-[var(--muted-foreground)] truncate">จำเป็น <strong class="text-[var(--foreground)] font-amount">${pctEssInc}%</strong> (฿${fmtCompact(sumEssTotal)})</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-sm bg-[var(--warning)] opacity-80 shrink-0"></span>
+              <span class="text-[var(--muted-foreground)] truncate">ทั่วไป <strong class="text-[var(--foreground)] font-amount">${pctOtherInc}%</strong> (฿${fmtCompact(sumOtherTotal)})</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-sm bg-[var(--saving)] shrink-0"></span>
+              <span class="text-[var(--muted-foreground)] truncate">ออม <strong class="text-[var(--foreground)] font-amount">${pctSavInc}%</strong> (฿${fmtCompact(sumSav)})</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="w-2.5 h-2.5 rounded-sm bg-[var(--success)] opacity-70 shrink-0"></span>
+              <span class="text-[var(--muted-foreground)] truncate">คงเหลือ <strong class="text-[var(--foreground)] font-amount">${pctRemInc}%</strong> (฿${fmtCompact(remainPos)})</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Charts Row: Donut Proportion + 12-Month Trend -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <!-- Donut Chart -->
+          <section class="lg:col-span-5 oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 flex flex-col space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-semibold">สัดส่วนค่าใช้จ่ายจำเป็น</h3>
+              <span class="text-xs text-[var(--muted-foreground)]">${essCatList.length} หมวดหมู่</span>
+            </div>
+            <div class="flex flex-col items-center gap-3">
+              ${donutSvg}
+              <div class="w-full space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                ${essCatList.length > 0 ? essCatList.map(c => `
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${c.color}"></span>
+                      <span class="font-medium truncate">${esc(c.name)}</span>
+                      <span class="text-[var(--muted-foreground)] shrink-0 tabular-nums">${c.pct}%</span>
+                    </div>
+                    <div class="text-right shrink-0 font-amount">
+                      <strong class="text-[var(--foreground)]">฿${fmt(c.total)}</strong>
+                      <span class="text-[var(--muted-foreground)] ml-1 text-[11px]">(~${fmtCompact(c.avg)}/ด.)</span>
+                    </div>
+                  </div>
+                `).join('') : '<div class="text-center text-xs text-[var(--muted-foreground)] py-4">ยังไม่ได้เลือกหมวดหมู่ค่าใช้จ่ายจำเป็น</div>'}
+              </div>
+            </div>
+          </section>
+
+          <!-- 12-Month Trend Bar Chart -->
+          <section class="lg:col-span-7 oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 flex flex-col justify-between space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold">กราฟค่าใช้จ่ายจำเป็น vs ทั่วไป (12 เดือน)</h3>
+                <p class="text-xs text-[var(--muted-foreground)]">เส้นประ = ค่าเฉลี่ยจำเป็นต่อเดือน (฿${fmt(avgEssMonth)}) · แตะแท่งเพื่อเปิดดูเดือนนั้น</p>
+              </div>
+              <div class="flex items-center gap-3 text-xs text-[var(--muted-foreground)]">
+                <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--primary)]"></span>จำเป็น</span>
+                <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-sm bg-[var(--accent)]"></span>ทั่วไป</span>
+              </div>
+            </div>
+            <div class="w-full overflow-x-auto my-auto">
+              <svg viewBox="0 0 ${svgW} ${chartH}" class="w-full min-w-[540px] h-auto" role="img" aria-label="กราฟค่าใช้จ่ายจำเป็น 12 เดือน">
+                ${gridTicks.map(t => `
+                  <line x1="${leftPad}" y1="${t.y}" x2="${svgW - 8}" y2="${t.y}" stroke="var(--card-border)" stroke-dasharray="3 3" />
+                  <text x="${leftPad - 6}" y="${t.y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="11">${t.label}</text>
+                `).join('')}
+                ${stackedBarsSvg}
+                ${avgEssMonth > 0 ? `
+                  <line x1="${leftPad}" y1="${avgY}" x2="${svgW - 8}" y2="${avgY}" stroke="var(--essential)" stroke-width="1.6" stroke-dasharray="5 4" />
+                  <text x="${svgW - 10}" y="${Math.max(topPad + 10, avgY - 4)}" text-anchor="end" fill="var(--essential)" font-size="10.5" font-weight="600">เฉลี่ย ฿${fmtCompact(avgEssMonth)}</text>
+                ` : ''}
+              </svg>
+            </div>
+          </section>
+        </div>
+
+        <!-- 12-Month Essential Ledger Table (Switchable Monthly / Matrix) -->
+        <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+          <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold">ตารางบัญชีค่าใช้จ่ายจำเป็น 12 เดือน (ปี ${state.selectedYear})</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">${state.essentialTableMode === 'monthly' ? 'คลิกแถวเดือนเพื่อเข้าไปแก้ไขหรือติ๊กจ่ายจริง' : 'แสดงยอดแต่ละหมวดหมู่จำเป็นครบทั้ง 12 เดือน'}</p>
+            </div>
+            <div class="inline-flex rounded-xl bg-[var(--secondary)] p-0.5 text-xs">
+              <button
+                type="button"
+                data-action="set-essential-table-mode"
+                data-mode="monthly"
+                class="px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${state.essentialTableMode === 'monthly' ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold shadow-sm' : 'text-[var(--muted-foreground)]'}"
+              >สรุปรายเดือน</button>
+              <button
+                type="button"
+                data-action="set-essential-table-mode"
+                data-mode="matrix"
+                class="px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${state.essentialTableMode === 'matrix' ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold shadow-sm' : 'text-[var(--muted-foreground)]'}"
+              >แยกตามรายการ</button>
+            </div>
+          </div>
+
+          ${state.essentialTableMode === 'monthly' ? `
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--card-border)] text-[var(--muted-foreground)] bg-[var(--tint-soft)]">
+                    <th class="text-left font-medium px-3 py-2.5">เดือน</th>
+                    <th class="text-right font-medium px-3 py-2.5">จำเป็น (จ่ายแล้ว)</th>
+                    <th class="text-right font-medium px-3 py-2.5">จำเป็น (ค้างจ่าย)</th>
+                    <th class="text-right font-medium px-3 py-2.5 text-[var(--essential)]">รวมจำเป็น</th>
+                    <th class="text-right font-medium px-3 py-2.5">รายจ่ายทั่วไป</th>
+                    <th class="text-right font-medium px-3 py-2.5">% ของรายจ่าย</th>
+                    <th class="text-right font-medium px-3 py-2.5">% ของรายรับ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${stats.map((s, idx) => {
+                    const pSpend = s.spendTotal > 0 ? Math.round((s.essTotal / s.spendTotal) * 100) : 0;
+                    const pInc = s.totalInc > 0 ? Math.round((s.essTotal / s.totalInc) * 100) : 0;
+                    return `
+                      <tr data-action="jump-month" data-month="${idx}" class="border-b border-[var(--card-border)] last:border-b-0 hover:bg-[var(--tint-soft)] cursor-pointer ${idx === state.selectedMonth ? 'bg-[var(--tint-soft)]' : ''}">
+                        <td class="px-3 py-2.5 font-medium whitespace-nowrap">${THAI_MONTHS[idx]}</td>
+                        <td class="px-3 py-2.5 text-right font-amount">${fmt(s.essPaid)}</td>
+                        <td class="px-3 py-2.5 text-right font-amount ${s.essWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(s.essWait)}</td>
+                        <td class="px-3 py-2.5 text-right font-amount font-semibold text-[var(--essential)]">${fmt(s.essTotal)}</td>
+                        <td class="px-3 py-2.5 text-right font-amount text-[var(--muted-foreground)]">${fmt(s.otherTotal)}</td>
+                        <td class="px-3 py-2.5 text-right font-amount">${s.spendTotal > 0 ? pSpend + '%' : '-'}</td>
+                        <td class="px-3 py-2.5 text-right font-amount ${pInc > 70 ? 'text-[var(--error)] font-semibold' : ''}">${s.totalInc > 0 ? pInc + '%' : '-'}</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+                <tfoot>
+                  <tr class="border-t border-[var(--border)] bg-[var(--tint-soft)] font-semibold">
+                    <td class="px-3 py-2.5 whitespace-nowrap">รวมทั้งปี</td>
+                    <td class="px-3 py-2.5 text-right font-amount">${fmt(sumEssPaid)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount ${sumEssWait > 0 ? 'text-[var(--warning)]' : 'text-[var(--muted-foreground)]'}">${fmt(sumEssWait)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--essential)]">${fmt(sumEssTotal)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--muted-foreground)]">${fmt(sumOtherTotal)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount">${essToSpendPct}%</td>
+                    <td class="px-3 py-2.5 text-right font-amount">${essToIncPct}%</td>
+                  </tr>
+                  <tr class="border-t border-[var(--card-border)] bg-[var(--background)] text-[var(--muted-foreground)]">
+                    <td class="px-3 py-2 whitespace-nowrap">เฉลี่ย / เดือน (${activeCount} ด.)</td>
+                    <td class="px-3 py-2 text-right font-amount">${fmt(sumEssPaid / activeCount)}</td>
+                    <td class="px-3 py-2 text-right font-amount">${fmt(sumEssWait / activeCount)}</td>
+                    <td class="px-3 py-2 text-right font-amount font-semibold text-[var(--foreground)]">${fmt(avgEssMonth)}</td>
+                    <td class="px-3 py-2 text-right font-amount">${fmt(sumOtherTotal / activeCount)}</td>
+                    <td class="px-3 py-2 text-right" colspan="2"></td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          ` : `
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--card-border)] text-[var(--muted-foreground)] bg-[var(--tint-soft)]">
+                    <th class="sticky left-0 z-10 bg-[var(--tint-soft)] text-left font-medium px-3 py-2.5 whitespace-nowrap">รายการจำเป็น</th>
+                    ${THAI_MONTHS_SHORT.map((ml, idx) => `<th class="text-right font-medium px-2.5 py-2.5 whitespace-nowrap ${idx === state.selectedMonth ? 'text-[var(--primary)] font-semibold' : ''}">${ml}</th>`).join('')}
+                    <th class="text-right font-medium px-3 py-2.5 whitespace-nowrap text-[var(--essential)]">รวมทั้งปี</th>
+                    <th class="text-right font-medium px-3 py-2.5 whitespace-nowrap">เฉลี่ย/ด.</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${essCatList.length > 0 ? essCatList.map(c => `
+                    <tr class="border-b border-[var(--card-border)] last:border-b-0 hover:bg-[var(--tint-soft)]">
+                      <td class="sticky left-0 z-10 bg-[var(--card)] px-3 py-2.5 font-medium whitespace-nowrap">
+                        <span class="inline-block w-2 h-2 rounded-full mr-1.5" style="background:${c.color}"></span>${esc(c.name)}
+                      </td>
+                      ${c.months.map(val => `<td class="px-2.5 py-2.5 text-right font-amount whitespace-nowrap ${val > 0 ? 'text-[var(--foreground)]' : 'text-[var(--placeholder)]'}">${val > 0 ? fmt(val) : '-'}</td>`).join('')}
+                      <td class="px-3 py-2.5 text-right font-amount font-semibold text-[var(--essential)] whitespace-nowrap">${fmt(c.total)}</td>
+                      <td class="px-3 py-2.5 text-right font-amount text-[var(--muted-foreground)] whitespace-nowrap">${fmt(c.avg)}</td>
+                    </tr>
+                  `).join('') : `<tr><td colspan="15" class="px-4 py-6 text-center text-[var(--muted-foreground)]">ยังไม่มีรายการค่าใช้จ่ายจำเป็นในปีนี้</td></tr>`}
+                </tbody>
+                <tfoot>
+                  <tr class="border-t border-[var(--border)] bg-[var(--tint-soft)] font-semibold">
+                    <td class="sticky left-0 z-10 bg-[var(--tint-soft)] px-3 py-2.5 whitespace-nowrap">รวมจำเป็น</td>
+                    ${stats.map(s => `<td class="px-2.5 py-2.5 text-right font-amount whitespace-nowrap">${s.essTotal > 0 ? fmt(s.essTotal) : '-'}</td>`).join('')}
+                    <td class="px-3 py-2.5 text-right font-amount text-[var(--essential)] whitespace-nowrap">${fmt(sumEssTotal)}</td>
+                    <td class="px-3 py-2.5 text-right font-amount whitespace-nowrap">${fmt(avgEssMonth)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          `}
+        </section>
+      `;
     }
 
     function renderYearView() {
@@ -1361,6 +2048,7 @@
 
       let sumIncPaid = 0, sumIncWait = 0, sumExpPaid = 0, sumExpWait = 0;
       let sumSpendPaid = 0, sumSpendWait = 0, sumSavPaid = 0, sumSavWait = 0;
+      let sumEssTotal = 0, sumOtherTotal = 0;
       const savCatTotals = {};
       const spendCatTotals = {};
       for (let i = 0; i < 12; i++) {
@@ -1372,6 +2060,8 @@
         sumSpendWait += stats[i].spendWait;
         sumSavPaid += stats[i].savPaid;
         sumSavWait += stats[i].savWait;
+        sumEssTotal += stats[i].essTotal;
+        sumOtherTotal += stats[i].otherTotal;
         for (const it of months[i].expenses) {
           const val = it.amount;
           const rawKey = it.name.trim() || 'อื่นๆ';
@@ -1383,7 +2073,7 @@
             if (it.checked) savCatTotals[key].paid += val;
           } else {
             if (val <= 0) continue;
-            if (!spendCatTotals[key]) spendCatTotals[key] = { paid: 0, planned: 0, subNames: new Set() };
+            if (!spendCatTotals[key]) spendCatTotals[key] = { paid: 0, planned: 0, subNames: new Set(), essential: isEssentialCategory(key) };
             spendCatTotals[key].planned += val;
             if (it.checked) spendCatTotals[key].paid += val;
             spendCatTotals[key].subNames.add(rawKey);
@@ -1392,6 +2082,22 @@
       }
       const sumActualRemain = sumIncPaid - sumExpPaid;
       const sumProjectedRemain = (sumIncPaid + sumIncWait) - (sumExpPaid + sumExpWait);
+      const sumSavTotal = sumSavPaid + sumSavWait;
+      const totalOutflow = sumEssTotal + sumOtherTotal + sumSavTotal;
+
+      const yearDonutSvg = buildDonutSvg(
+        [
+          { label: 'ค่าใช้จ่ายจำเป็น', value: sumEssTotal, color: '#D96F60' },
+          { label: 'รายจ่ายทั่วไป', value: sumOtherTotal, color: '#CE7E29' },
+          { label: 'ออม', value: sumSavTotal, color: '#2B8A8A' }
+        ],
+        'รวมใช้+ออม',
+        '฿' + fmtCompact(totalOutflow),
+        164
+      );
+      const pctEssOut = totalOutflow > 0 ? Math.round((sumEssTotal / totalOutflow) * 1000) / 10 : 0;
+      const pctOtherOut = totalOutflow > 0 ? Math.round((sumOtherTotal / totalOutflow) * 1000) / 10 : 0;
+      const pctSavOut = totalOutflow > 0 ? Math.round((sumSavTotal / totalOutflow) * 1000) / 10 : 0;
 
       const maxVal = Math.max(1000, ...stats.map(s => Math.max(s.totalInc, s.totalExp)));
       const chartH = 190;
@@ -1416,7 +2122,7 @@
         const barW = 14;
         return `
           <g class="cursor-pointer" data-action="jump-month" data-month="${idx}">
-            <title>${THAI_MONTHS[idx]} ${state.selectedYear}: รายรับ ฿${fmt(s.totalInc)} | รายจ่าย ฿${fmt(s.spendTotal)} | ออม ฿${fmt(s.savTotal)} | คาดเหลือ ฿${fmt(s.projectedRemaining)}</title>
+            <title>${THAI_MONTHS[idx]} ${state.selectedYear}: รายรับ ฿${fmt(s.totalInc)} | จำเป็น ฿${fmt(s.essTotal)} | ทั่วไป ฿${fmt(s.otherTotal)} | ออม ฿${fmt(s.savTotal)}</title>
             <rect x="${x0 - 4}" y="${topPad}" width="${colW - 8}" height="${plotH}" rx="4" fill="transparent" />
             <rect x="${x0}" y="${topPad + plotH - incH}" width="${barW}" height="${Math.max(0, incH)}" rx="3" fill="var(--success)" opacity="0.28" />
             <rect x="${x0}" y="${topPad + plotH - incPaidH}" width="${barW}" height="${Math.max(0, incPaidH)}" rx="3" fill="var(--success)" />
@@ -1444,7 +2150,7 @@
           <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
             <div class="text-xs text-[var(--muted-foreground)]">รายจ่ายจริงทั้งปี</div>
             <div class="mt-1.5 text-lg sm:text-xl font-bold font-heading tabular-nums text-[var(--primary)]">฿${fmt(sumSpendPaid)}</div>
-            <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">ค้างจ่าย ฿${fmt(sumSpendWait)}</div>
+            <div class="mt-1 text-xs text-[var(--muted-foreground)] font-amount">จำเป็น ฿${fmtCompact(sumEssTotal)} · ค้าง ฿${fmtCompact(sumSpendWait)}</div>
           </div>
           <div class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl p-3.5 sm:p-4">
             <div class="text-xs text-[var(--muted-foreground)]">ออมจริงทั้งปี</div>
@@ -1531,6 +2237,35 @@
 
           <div class="lg:col-span-5 space-y-4">
             <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
+              <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between gap-2">
+                <h2 class="text-sm font-semibold">สัดส่วนใช้จ่ายทั้งปี</h2>
+                <button
+                  type="button"
+                  data-action="set-view"
+                  data-view="essential"
+                  class="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                >เจาะลึกค่าใช้จ่ายจำเป็น →</button>
+              </div>
+              <div class="p-4 flex flex-col sm:flex-row lg:flex-col xl:flex-row items-center gap-4">
+                ${yearDonutSvg}
+                <div class="flex-1 w-full space-y-2.5 text-xs">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full bg-[#D96F60]"></span>ค่าใช้จ่ายจำเป็น</span>
+                    <span class="font-amount font-semibold">฿${fmt(sumEssTotal)} <span class="text-[var(--muted-foreground)] font-normal">(${pctEssOut}%)</span></span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full bg-[#CE7E29]"></span>รายจ่ายทั่วไป</span>
+                    <span class="font-amount font-semibold">฿${fmt(sumOtherTotal)} <span class="text-[var(--muted-foreground)] font-normal">(${pctOtherOut}%)</span></span>
+                  </div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-full bg-[#2B8A8A]"></span>ออม</span>
+                    <span class="font-amount font-semibold text-[var(--saving)]">฿${fmt(sumSavTotal)} <span class="text-[var(--muted-foreground)] font-normal">(${pctSavOut}%)</span></span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="oros-card bg-[var(--card)] border border-[var(--border)] rounded-2xl overflow-hidden">
               <div class="px-4 py-3.5 border-b border-[var(--card-border)] flex items-center justify-between">
                 <div class="flex items-center gap-2">
                   <span class="w-2.5 h-2.5 rounded-full bg-[var(--saving)]"></span>
@@ -1573,7 +2308,11 @@
                   return `
                     <div class="space-y-1">
                       <div class="flex items-center justify-between text-xs gap-2">
-                        <span class="font-medium truncate">${esc(c.name)}${c.subNames && c.subNames.size > 1 ? ` <span class="font-normal text-[var(--muted-foreground)]">(รวม ${c.subNames.size} รายการ)</span>` : ''}</span>
+                        <span class="font-medium truncate">
+                          ${esc(c.name)}
+                          ${c.essential ? `<span class="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-[var(--tint-essential)] text-[var(--essential)] font-medium">จำเป็น</span>` : ''}
+                          ${c.subNames && c.subNames.size > 1 ? ` <span class="font-normal text-[var(--muted-foreground)]">(รวม ${c.subNames.size} รายการ)</span>` : ''}
+                        </span>
                         <span class="font-amount shrink-0">
                           <strong class="text-[var(--foreground)]">฿${fmt(c.paid)}</strong>
                           ${c.planned > c.paid ? `<span class="text-[var(--muted-foreground)]"> / ${fmt(c.planned)}</span>` : ''}
@@ -1694,10 +2433,18 @@
                   <label class="block text-xs text-[var(--muted-foreground)] mb-1">หมายเหตุสั้นๆ (ไม่บังคับ)</label>
                   <input name="note" type="text" value="${esc(it.note || '')}" placeholder="เช่น ฟัน3000/2-3, โอนจาก SCB" class="w-full px-3 py-2 text-sm rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
                 </div>
-                <label class="flex items-center gap-2 text-xs text-[var(--foreground)] cursor-pointer pt-1">
-                  <input type="checkbox" name="checked" ${it.checked ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4 rounded" />
-                  <span>${section === 'incomes' ? 'รับเงินเข้าบัญชีแล้ว' : (isSavingsItem(it) ? 'ออมแล้ว' : 'จ่ายเงินจริงแล้ว')}</span>
-                </label>
+                <div class="flex flex-wrap items-center gap-4 pt-1">
+                  <label class="flex items-center gap-2 text-xs text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" name="checked" ${it.checked ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4 rounded" />
+                    <span>${section === 'incomes' ? 'รับเงินเข้าบัญชีแล้ว' : (isSavingsItem(it) ? 'ออมแล้ว' : 'จ่ายเงินจริงแล้ว')}</span>
+                  </label>
+                  ${section === 'expenses' && !isSavingsItem(it) ? `
+                    <label class="flex items-center gap-2 text-xs text-[var(--essential)] font-medium cursor-pointer">
+                      <input type="checkbox" name="isEssential" ${isEssentialItem(it) ? 'checked' : ''} class="accent-[var(--primary)] w-4 h-4 rounded" />
+                      <span>จัดเป็นค่าใช้จ่ายจำเป็น</span>
+                    </label>
+                  ` : ''}
+                </div>
 
                 <div class="pt-3 border-t border-[var(--card-border)] flex items-center justify-between gap-2">
                   <button type="button" data-action="delete-item" data-section="${section}" data-id="${id}" class="px-3 py-2 rounded-xl text-xs font-medium text-[var(--error)] hover:bg-[var(--tint-error)] cursor-pointer">ลบรายการนี้</button>
@@ -1757,10 +2504,18 @@
                   <label class="block text-xs text-[var(--muted-foreground)] mb-1">จำนวนเงิน (พิมพ์สูตรได้ เช่น 500+300)</label>
                   <input name="amount" type="text" inputmode="decimal" placeholder="0.00" class="w-full px-3 py-2.5 text-sm font-mono tabular-nums rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] placeholder:text-[var(--placeholder)] focus:outline-none focus:border-[var(--primary)]" />
                 </div>
-                <label class="flex items-center gap-2.5 py-1 text-sm text-[var(--foreground)] cursor-pointer">
-                  <input type="checkbox" name="checked" class="accent-[var(--primary)] w-5 h-5 rounded" />
-                  <span>${sec === 'incomes' ? 'ติ๊กเงินเข้าแล้วทันที' : (sec === 'savings' ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
-                </label>
+                <div class="space-y-1.5">
+                  <label class="flex items-center gap-2.5 py-1 text-sm text-[var(--foreground)] cursor-pointer">
+                    <input type="checkbox" name="checked" class="accent-[var(--primary)] w-5 h-5 rounded" />
+                    <span>${sec === 'incomes' ? 'ติ๊กเงินเข้าแล้วทันที' : (sec === 'savings' ? 'ติ๊กออมแล้วทันที' : 'ติ๊กจ่ายจริงแล้วทันที')}</span>
+                  </label>
+                  ${sec === 'expenses' ? `
+                    <label class="flex items-center gap-2.5 py-1 text-sm text-[var(--essential)] font-medium cursor-pointer">
+                      <input type="checkbox" name="isEssential" checked class="accent-[var(--primary)] w-5 h-5 rounded" />
+                      <span>จัดเป็นค่าใช้จ่ายจำเป็น</span>
+                    </label>
+                  ` : ''}
+                </div>
                 <div class="pt-2 flex gap-2">
                   <button type="button" data-action="close-modal" class="flex-1 py-2.5 rounded-xl text-xs font-medium bg-[var(--secondary)] text-[var(--foreground)] cursor-pointer">ยกเลิก</button>
                   <button type="submit" class="flex-1 py-2.5 rounded-xl text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer">เพิ่มรายการ</button>
@@ -1803,6 +2558,7 @@
                 </button>
                 <button type="button" data-action="copy-next-month" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">คัดลอกแผนไปเดือนถัดไป (ล้างติ๊ก)</button>
                 <button type="button" data-action="export-csv" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">ส่งออก CSV เดือนนี้</button>
+                <button type="button" data-action="export-essential-csv" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">ส่งออก CSV ค่าใช้จ่ายจำเป็นทั้งปี</button>
                 <button type="button" data-action="export-json" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">สำรองข้อมูลทั้งหมด (JSON)</button>
                 <button type="button" data-action="import-json" class="w-full text-left px-3.5 py-2.5 rounded-xl bg-[var(--secondary)] hover:bg-[var(--accent)] cursor-pointer">นำเข้าไฟล์สำรอง (JSON)</button>
               </div>
@@ -1881,6 +2637,14 @@
               <button
                 type="button"
                 data-action="set-view"
+                data-view="essential"
+                class="px-3 py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${state.view === 'essential'
+                  ? 'bg-[var(--tint-essential)] text-[var(--essential)] font-semibold'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'}"
+              >ค่าใช้จ่ายจำเป็น</button>
+              <button
+                type="button"
+                data-action="set-view"
                 data-view="year"
                 class="px-3 py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${state.view === 'year'
                   ? 'bg-[var(--secondary)] text-[var(--foreground)]'
@@ -1923,6 +2687,7 @@
                   <button type="button" data-action="open-sync-modal" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ตั้งค่าซิงค์ Google Sheets</button>
                   <button type="button" data-action="copy-next-month" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">คัดลอกแผนไปเดือนถัดไป</button>
                   <button type="button" data-action="export-csv" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ส่งออก CSV เดือนนี้</button>
+                  <button type="button" data-action="export-essential-csv" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">ส่งออก CSV ค่าใช้จ่ายจำเป็นทั้งปี</button>
                   <button type="button" data-action="export-json" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">สำรองข้อมูลทั้งหมด (JSON)</button>
                   <button type="button" data-action="import-json" class="w-full text-left px-3.5 py-2 hover:bg-[var(--secondary)] cursor-pointer">นำเข้าไฟล์สำรอง (JSON)</button>
                 </div>
@@ -1932,12 +2697,12 @@
         </header>
 
         <main class="space-y-4">
-          ${state.view === 'month' ? renderMonthView() : renderYearView()}
+          ${state.view === 'month' ? renderMonthView() : (state.view === 'essential' ? renderEssentialView() : renderYearView())}
         </main>
 
         <!-- Mobile Sticky Bottom Navigation Bar -->
         <nav aria-label="เมนูหลักมือถือ" class="sm:hidden fixed bottom-0 inset-x-0 z-30 bg-[var(--card)] border-t border-[var(--border)] safe-pb shadow-[0_-4px_16px_rgba(178,102,88,0.08)]">
-          <div class="grid grid-cols-4 py-1.5 text-xs">
+          <div class="grid grid-cols-5 py-1.5 text-[11px]">
             <button
               type="button"
               data-action="set-view"
@@ -1950,11 +2715,11 @@
             <button
               type="button"
               data-action="set-view"
-              data-view="year"
-              class="flex flex-col items-center justify-center gap-0.5 cursor-pointer ${state.view === 'year' ? 'text-[var(--primary)] font-semibold' : 'text-[var(--muted-foreground)]'}"
+              data-view="essential"
+              class="flex flex-col items-center justify-center gap-0.5 cursor-pointer ${state.view === 'essential' ? 'text-[var(--primary)] font-semibold' : 'text-[var(--muted-foreground)]'}"
             >
-              <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/></svg>
-              <span>ภาพรวมปี</span>
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
+              <span>จำเป็น</span>
             </button>
             <button
               type="button"
@@ -1964,7 +2729,16 @@
               <span class="w-7 h-7 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center shadow-sm">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
               </span>
-              <span>เพิ่มรายการ</span>
+              <span>เพิ่ม</span>
+            </button>
+            <button
+              type="button"
+              data-action="set-view"
+              data-view="year"
+              class="flex flex-col items-center justify-center gap-0.5 cursor-pointer ${state.view === 'year' ? 'text-[var(--primary)] font-semibold' : 'text-[var(--muted-foreground)]'}"
+            >
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/></svg>
+              <span>ภาพรวมปี</span>
             </button>
             <button
               type="button"
@@ -2144,6 +2918,30 @@
         case 'export-csv':
           exportMonthCSV();
           break;
+        case 'export-essential-csv':
+          state.menuOpen = false;
+          state.modal = null;
+          exportEssentialCSV();
+          render();
+          break;
+        case 'toggle-essential-cat':
+          toggleEssentialCategory(btn.dataset.category);
+          break;
+        case 'toggle-essential-add':
+          state.essentialAddOpen = !state.essentialAddOpen;
+          render();
+          if (state.essentialAddOpen) {
+            requestAnimationFrame(() => {
+              const inp = document.getElementById('essential-add-name');
+              if (inp) inp.focus();
+            });
+          }
+          break;
+        case 'set-essential-table-mode':
+          state.essentialTableMode = btn.dataset.mode === 'matrix' ? 'matrix' : 'monthly';
+          saveState();
+          render();
+          break;
         case 'import-json':
           triggerImportJSON();
           break;
@@ -2255,7 +3053,11 @@
           renderModal();
         }
       } else if (type === 'add-item') {
-        addItem(form.dataset.section, fd.get('name') || '', fd.get('amount') || '', fd.get('checked') === 'on');
+        const sec = form.dataset.section;
+        const isEssOpt = sec === 'expenses' ? (fd.get('isEssential') === 'on') : undefined;
+        addItem(sec, fd.get('name') || '', fd.get('amount') || '', fd.get('checked') === 'on', isEssOpt);
+      } else if (type === 'add-essential') {
+        addEssentialExpense(fd.get('name') || '', fd.get('amount') || '', fd.get('applyAllMonths') === 'on');
       } else if (type === 'edit-item') {
         const m = currentMonthData();
         const it = m[form.dataset.section].find(x => x.id === form.dataset.id);
@@ -2272,6 +3074,9 @@
         it.planned = planRes.value;
         it.note = String(fd.get('note') || '').trim();
         it.checked = fd.get('checked') === 'on';
+        if (form.dataset.section === 'expenses' && !isSavingsItem(it)) {
+          it.isEssential = fd.get('isEssential') === 'on';
+        }
         state.modal = null;
         saveState();
         render();

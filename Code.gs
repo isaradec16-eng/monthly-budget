@@ -18,6 +18,7 @@
 
 // จับคู่ปี พ.ศ. กับชื่อแท็บใน Google Sheet ของคุณ (แก้ชื่อแท็บได้ที่นี่)
 const YEAR_SHEETS = [
+  { year: '2569', sheetName: '69' },
   { year: '2569', sheetName: '69Detal' },
   { year: '2570', sheetName: '70' }
 ];
@@ -26,6 +27,7 @@ const YEAR_SHEETS = [
 const API_PIN = '';
 
 const META_SHEET_NAME = 'AppSyncMeta';
+const ESSENTIAL_CONFIG_KEY = 'config_essential';
 const TIMEZONE = 'Asia/Bangkok';
 const PURE_MATH_RE = /^=[0-9+\-*/().\s]+$/;
 
@@ -63,6 +65,7 @@ function resolveYearSheets(ss) {
 
   for (let i = 0; i < YEAR_SHEETS.length; i++) {
     const cfg = YEAR_SHEETS[i];
+    if (seenYears[cfg.year]) continue;
     const sh = ss.getSheetByName(cfg.sheetName);
     if (sh) {
       result.push({ year: cfg.year, sheetName: cfg.sheetName, sheet: sh });
@@ -267,7 +270,7 @@ function readYearData(sheet, year, metaMap) {
       const hasComplexFormula = rawF.startsWith('=') && !expr;
       if (!name && amt === 0 && !chk) continue;
       const em = expMeta[j] || {};
-      expenses.push({
+      const expItem = {
         id: year + '_' + m + '_e_' + j,
         slotIndex: j,
         name: name || ('รายจ่าย ' + (j + 1)),
@@ -277,7 +280,10 @@ function readYearData(sheet, year, metaMap) {
         expr: expr,
         hasComplexFormula: hasComplexFormula,
         note: em.note || ''
-      });
+      };
+      if (typeof em.isEssential === 'boolean') expItem.isEssential = em.isEssential;
+      if (typeof em.isSaving === 'boolean') expItem.isSaving = em.isSaving;
+      expenses.push(expItem);
     }
     if (Array.isArray(meta.extraExpenses)) {
       for (let k = 0; k < meta.extraExpenses.length; k++) {
@@ -333,10 +339,13 @@ function writeMonthToSheet(ss, sheet, year, monthIndex, monthData) {
           sheet.getRange(r, slot.colStart + 2).setValue(newAmt === 0 ? '' : newAmt);
         }
 
-        metaObj[j] = {
+        const entry = {
           planned: typeof it.planned === 'number' ? it.planned : newAmt,
           note: String(it.note || '')
         };
+        if (typeof it.isEssential === 'boolean') entry.isEssential = it.isEssential;
+        if (typeof it.isSaving === 'boolean') entry.isSaving = it.isSaving;
+        metaObj[j] = entry;
       } else {
         // ช่องว่างที่เหลือ (กรณีลบรายการ)
         sheet.getRange(r, slot.colStart).setValue(false);
@@ -348,7 +357,7 @@ function writeMonthToSheet(ss, sheet, year, monthIndex, monthData) {
     // รายการที่เกินจำนวนแถวตารางเก็บใน AppSyncMeta
     for (let j = maxSlots; j < items.length; j++) {
       const it = items[j];
-      extra.push({
+      const extraItem = {
         id: it.id || (year + '_' + monthIndex + '_x_' + j),
         slotIndex: j,
         name: String(it.name || ''),
@@ -357,7 +366,10 @@ function writeMonthToSheet(ss, sheet, year, monthIndex, monthData) {
         planned: typeof it.planned === 'number' ? it.planned : parseNumber(it.amount),
         expr: String(it.expr || ''),
         note: String(it.note || '')
-      });
+      };
+      if (typeof it.isEssential === 'boolean') extraItem.isEssential = it.isEssential;
+      if (typeof it.isSaving === 'boolean') extraItem.isSaving = it.isSaving;
+      extra.push(extraItem);
     }
     return { metaObj: metaObj, extra: extra };
   }
@@ -398,7 +410,8 @@ function doGet(e) {
       spreadsheetName: ss.getName(),
       sheetMap: sheetMap,
       serverTime: Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss'),
-      years: years
+      years: years,
+      essentialRules: metaMap[ESSENTIAL_CONFIG_KEY] || null
     });
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message });
@@ -416,6 +429,16 @@ function doPost(e) {
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const action = body.action;
+
+    if (action === 'save_essential_config') {
+      const rules = (body.essentialRules && typeof body.essentialRules === 'object') ? body.essentialRules : {};
+      writeMetaEntry(ss, ESSENTIAL_CONFIG_KEY, rules);
+      return jsonResponse({
+        ok: true,
+        action: 'save_essential_config',
+        serverTime: Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss')
+      });
+    }
 
     if (action === 'save_month') {
       const year = String(body.year || '');
