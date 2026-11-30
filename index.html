@@ -635,8 +635,15 @@
         state.syncStatus = 'synced';
         saveState();
         const sr = res.scanResult || {};
+        const srErrors = Array.isArray(sr.errors) ? sr.errors : [];
+        if (srErrors.length > 0) {
+          state.receiptStatus = Object.assign({}, state.receiptStatus, { lastErrors: srErrors });
+          saveState();
+        }
         if (sr.processedFiles > 0) {
-          showToast('สแกนใบเสร็จใหม่ ' + sr.processedFiles + ' ไฟล์ (+' + fmt(sr.totalAdded || 0) + ' บ.) ลงชีตแล้ว!');
+          showToast('สแกนใบเสร็จใหม่ ' + sr.processedFiles + ' ไฟล์ (+' + fmt(sr.totalAdded || 0) + ' บ.)' + (srErrors.length > 0 ? ' · ผิดพลาด ' + srErrors.length + ' ไฟล์' : ' ลงชีตแล้ว!'));
+        } else if (srErrors.length > 0) {
+          showToast('พบใบเสร็จใหม่แต่อ่านไม่สำเร็จ: ' + srErrors[0]);
         } else {
           showToast('ตรวจสอบ Drive แล้ว ไม่พบใบเสร็จใหม่');
         }
@@ -2260,6 +2267,15 @@
               >${state.receiptSetupGuideOpen ? 'ซ่อนวิธีตั้งค่า' : 'วิธีเปิดอัตโนมัติ'}</button>
             </div>
           </div>
+
+          ${Array.isArray(st.lastErrors) && st.lastErrors.length > 0 ? `
+            <div class="fade-in p-3.5 rounded-xl bg-[var(--tint-error)] border border-[var(--border)] text-xs text-[var(--error)] space-y-1">
+              <div class="font-semibold">พบไฟล์ใบเสร็จใหม่ แต่ระบบอ่านไม่สำเร็จ (${st.lastErrors.length} ไฟล์):</div>
+              <ul class="list-disc list-inside space-y-0.5 break-words">
+                ${st.lastErrors.map(e => `<li>${esc(e)}</li>`).join('')}
+              </ul>
+            </div>
+          ` : ''}
 
           ${state.receiptSetupGuideOpen ? `
             <div class="fade-in p-3.5 rounded-xl bg-[var(--tint-soft)] border border-[var(--card-border)] text-xs text-[var(--muted-foreground)] space-y-1.5">

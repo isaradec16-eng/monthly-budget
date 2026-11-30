@@ -34,7 +34,8 @@ const FALLBACK_SPREADSHEET_ID = '1075Sz1wFQmMm5IXeVJjrHyRV4OHdiOxYw78sIFuR8IU';
 // ค่าเริ่มต้นสำหรับระบบสแกนใบเสร็จจาก Google Drive
 const DEFAULT_RECEIPT_FOLDER_ID = '1YhxlMWEi4cG42be900g-PNoxNxSoAD9z';
 const DEFAULT_RECEIPT_CUTOFF_DAY = 25; // ตัดรอบบัญชีวันที่ 25: ใบเสร็จตั้งแต่วันที่ 25 เป็นต้นไปจะถูกนับเป็นรายจ่ายของเดือนถัดไป
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.0-flash'];
 const RECEIPT_SHEET_NAME = 'ใบเสร็จ';
 const RECEIPT_MAX_FILES_PER_RUN = 8;
 const RECEIPT_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
@@ -726,6 +727,124 @@ function parseDateParts(isoDate, cutoffDay) {
 }
 
 /**
+ * ค้นหาโมเดล Gemini Flash ที่ใช้งานได้จริงจาก ListModels API (ใช้เป็นตัวสำรองอัตโนมัติหากโมเดลเดิมถูกปิดใช้งาน)
+ */
+function discoverGeminiFlashModels(apiKey) {
+  try {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(apiKey);
+    const resp = UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
+    if (resp.getResponseCode() !== 200) return [];
+    const data = JSON.parse(resp.getContentText() || '{}');
+    const models = Array.isArray(data.models) ? data.models : [];
+    const flashModels = [];
+    for (let i = 0; i < models.length; i++) {
+      const m = models[i] || {};
+      const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+      if (methods.indexOf('generateContent') === -1) continue;
+      const name = String(m.name || '').replace(/^models\//, '');
+      if (!/^gemini-/.test(name)) continue;
+      if (/embedding|aqa|tts|audio|image|robotics|computer-use/i.test(name)) continue;
+      if (/flash/i.test(name)) {
+        flashModels.push(name);
+      }
+    }
+    // เรียงรุ่นใหม่สุดขึ้นก่อน และให้รุ่นหลัก (ไม่ใช่ lite/exp) มาก่อน
+    flashModels.sort(function (a, b) {
+      const score = function (s) {
+        const ver = s.match(/gemini-(\d+)(?:\.(\d+))?/i);
+        const major = ver ? parseInt(ver[1], 10) : 0;
+        const minor = ver && ver[2] ? parseInt(ver[2], 10) : 0;
+        const isLite = /lite/i.test(s) ? -1 : 0;
+        const isStable = /preview|exp/i.test(s) ? -0.5 : 0;
+        return major * 100 + minor * 10 + isLite + isStable;
+      };
+      return score(b) - score(a);
+    });
+    return flashModels;
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * เรียก Gemini generateContent พร้อมระบบเปลี่ยนโมเดลอัตโนมัติเมื่อเจอ HTTP 404 (โมเดลเดิมถูกยกเลิก)
+ */
+function callGeminiWithFallback(apiKey, preferredModel, reqPayload) {
+  const queue = [];
+  const tried = {};
+  function enqueue(m) {
+    const clean = String(m || '').replace(/^models\//, '').trim();
+    if (clean && !tried[clean] && queue.indexOf(clean) === -1) {
+      queue.push(clean);
+    }
+  }
+
+  enqueue(preferredModel);
+  for (let i = 0; i < GEMINI_FALLBACK_MODELS.length; i++) {
+    enqueue(GEMINI_FALLBACK_MODELS[i]);
+  }
+
+  let discovered = false;
+  let lastError = '';
+  let attempts = 0;
+
+  while (queue.length > 0 && attempts < 6) {
+    const currentModel = queue.shift();
+    if (tried[currentModel]) continue;
+    tried[currentModel] = true;
+    attempts++;
+
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+      encodeURIComponent(currentModel) + ':generateContent?key=' + encodeURIComponent(apiKey);
+
+    const resp = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(reqPayload),
+      muteHttpExceptions: true
+    });
+
+    const code = resp.getResponseCode();
+    const bodyText = resp.getContentText();
+    if (code >= 200 && code < 300) {
+      if (currentModel !== preferredModel) {
+        try {
+          PropertiesService.getScriptProperties().setProperty('GEMINI_MODEL', currentModel);
+        } catch (e) {}
+      }
+      return bodyText;
+    }
+
+    lastError = 'Gemini API HTTP ' + code + ' (' + currentModel + '): ' + bodyText.slice(0, 220);
+
+    if (code === 404) {
+      // ดึงชื่อโมเดลที่ Google แนะนำจากข้อความ 404 (ถ้ามี) มาลองเป็นตัวถัดไปทันที
+      const suggested = bodyText.match(/models\/(gemini-[a-zA-Z0-9._-]+)/g) || [];
+      for (let s = suggested.length - 1; s >= 0; s--) {
+        const cand = suggested[s].replace(/^models\//, '');
+        if (!tried[cand]) {
+          queue.unshift(cand);
+        }
+      }
+      // หากยังไม่เคยดึงรายชื่อโมเดลจริง ให้ลองค้นหาจาก ListModels API
+      if (!discovered) {
+        discovered = true;
+        const liveModels = discoverGeminiFlashModels(apiKey);
+        for (let k = 0; k < liveModels.length; k++) {
+          enqueue(liveModels[k]);
+        }
+      }
+      continue;
+    }
+
+    // ข้อผิดพลาดอื่น (เช่น 401 คีย์ผิด, 429 โควต้าเต็ม) ให้หยุดและแจ้งทันที
+    throw new Error(lastError);
+  }
+
+  throw new Error(lastError || 'ไม่พบโมเดล Gemini ที่ใช้งานได้');
+}
+
+/**
  * เรียก Gemini API อ่านรูปภาพ/PDF ใบเสร็จและแจกแจงรายการสินค้าเป็น JSON
  */
 function extractReceiptWithGemini(file, apiKey, model) {
@@ -765,9 +884,6 @@ function extractReceiptWithGemini(file, apiKey, model) {
     '  ]\n' +
     '}';
 
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-    encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey);
-
   const reqPayload = {
     contents: [
       {
@@ -783,19 +899,7 @@ function extractReceiptWithGemini(file, apiKey, model) {
     }
   };
 
-  const resp = UrlFetchApp.fetch(url, {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(reqPayload),
-    muteHttpExceptions: true
-  });
-
-  const code = resp.getResponseCode();
-  const bodyText = resp.getContentText();
-  if (code < 200 || code >= 300) {
-    throw new Error('Gemini API HTTP ' + code + ': ' + bodyText.slice(0, 220));
-  }
-
+  const bodyText = callGeminiWithFallback(apiKey, model, reqPayload);
   const parsedResp = JSON.parse(bodyText);
   const textOut = parsedResp &&
     parsedResp.candidates &&
@@ -1100,8 +1204,10 @@ function scanDriveReceipts(opts) {
     const nowStr = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
     totalAdded = Math.round(totalAdded * 100) / 100;
     const summaryText = processedFiles > 0
-      ? ('อ่านใหม่ ' + processedFiles + ' ไฟล์ (' + addedItems + ' รายการ, ' + totalAdded.toFixed(2) + ' บ.)')
-      : ('ไม่พบไฟล์ใหม่ (ข้ามแล้ว ' + skippedFiles + ' ไฟล์)');
+      ? ('อ่านใหม่ ' + processedFiles + ' ไฟล์ (' + addedItems + ' รายการ, ' + totalAdded.toFixed(2) + ' บ.)' + (errors.length > 0 ? ' · ผิดพลาด ' + errors.length + ' ไฟล์' : ''))
+      : (errors.length > 0
+          ? ('พบ ' + candidates.length + ' ไฟล์ใหม่ แต่อ่านไม่สำเร็จ (' + errors.length + ' ข้อผิดพลาด)')
+          : ('ไม่พบไฟล์ใหม่ (ข้ามแล้ว ' + skippedFiles + ' ไฟล์)'));
 
     writeMetaEntry(ss, RECEIPT_STATUS_KEY, {
       lastScanTime: nowStr,
@@ -1139,7 +1245,8 @@ function buildReceiptStatusPayload(metaMap) {
     cutoffDay: cfg.cutoffDay,
     triggerEnabled: hasReceiptTrigger(),
     lastScanTime: st.lastScanTime || '',
-    lastScanSummary: st.lastScanSummary || ''
+    lastScanSummary: st.lastScanSummary || '',
+    lastErrors: Array.isArray(st.errors) ? st.errors : []
   };
 }
 
